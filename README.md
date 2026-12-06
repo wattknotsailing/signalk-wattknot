@@ -36,7 +36,7 @@ its timeout on every attempt. The first beta boat was exactly that
 3. The plugin's status line should read `N2K: connected · Victron:
    connected` within a few seconds, and Wattknot moves on by itself.
 
-A code works once and for ten minutes; Wattknot replaces it when it runs
+A code works once and for two hours; Wattknot replaces it when it runs
 out, so use the one on the screen. If the plugin says *That code didn't
 work*, type the code Wattknot is showing now. Once connected, leave the
 code where it is: the plugin remembers the connection it stood for, and a

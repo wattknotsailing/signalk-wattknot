@@ -267,7 +267,7 @@ and the producer swaps it for the two values:
 | `429` | Too many tries from this address: thirty are allowed in ten minutes. |
 
 A code is six decimal digits, shown as `482 913`; a producer ignores the
-space. It is good for ten minutes and for **one** swap, so a producer keeps
+space. It is good for two hours and for **one** swap, so a producer keeps
 what it was given — a second request with the same code is a `404`. It must
 therefore never retry a `404`, and should retry anything else (no network
 yet, a `429`, a `5xx`) no faster than the allowance.

@@ -133,10 +133,10 @@ function createStreak ({ first, repeat, ended }) {
 
 // A code the relay could not be asked about (no internet yet, or too many
 // tries from this address) is asked about again after this long. A code lives
-// ten minutes and an address is allowed thirty tries in ten, so one try every
-// 30 s stays inside the allowance for the code's whole life; when the code
-// dies the relay's answer becomes a refusal, which is final, so the retrying
-// ends by itself.
+// two hours and an address is allowed thirty tries in ten minutes, so one try
+// every 30 s stays inside the allowance however long it goes on; when the
+// code dies the relay's answer becomes a refusal, which is final, so the
+// retrying ends by itself.
 const PAIR_RETRY_MS = 30000
 
 // What the owner reads while the plugin has no boat ID and token to dial
