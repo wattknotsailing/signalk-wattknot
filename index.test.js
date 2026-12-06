@@ -214,31 +214,31 @@ describe('plugin shape (Signal K plugin API, README "Settings")', () => {
     // Row order on the page: the code, then (hidden) the connection it stands
     // for, then the switches.
     expect(Object.keys(schema.properties)).toEqual(['code', 'localAddress', 'boatId', 'token', 'sendN2k', 'sendVictron', 'allowSwitches'])
-    for (const field of Object.values(schema.properties)) {
-      expect(field.title).not.toBe('')
-      expect(field.description).not.toBe('')
-    }
+    for (const field of Object.values(schema.properties)) expect(field.title).not.toBe('')
     for (const key of ['code', 'localAddress', 'boatId', 'token']) expect(schema.properties[key].type).toBe('string')
-    expect(schema.properties.code).toEqual({
-      type: 'string',
-      title: 'Wattknot code',
-      description: 'The 6-digit code shown in your Wattknot setup. Leave it as it is once your boat is connected.'
+    // What the owner sees is a title and nothing under it: the code and the
+    // two feed switches, whole, so a description cannot creep back in.
+    expect(schema.properties.code).toEqual({ type: 'string', title: 'Wattknot code' })
+    expect(schema.properties.sendN2k).toEqual({ type: 'boolean', title: 'Send NMEA 2000 data', default: true })
+    expect(schema.properties.sendVictron).toEqual({ type: 'boolean', title: 'Send Victron data', default: true })
+    // The one sentence on the page: the owner's yes to Wattknot operating
+    // their equipment, naming what lib/victron.js WRITABLE admits.
+    expect(schema.properties.allowSwitches).toEqual({
+      type: 'boolean',
+      title: 'Allow switches',
+      description: 'Lets Wattknot switch your relays and set your inverter\'s mode.',
+      default: false
     })
-    expect(schema.properties.sendN2k).toMatchObject({ type: 'boolean', title: 'Send NMEA 2000 data', default: true })
-    expect(schema.properties.sendVictron).toMatchObject({ type: 'boolean', title: 'Send Victron data', default: true })
-    expect(schema.properties.allowSwitches).toMatchObject({ type: 'boolean', title: 'Allow switches', default: false })
-    // The owner's yes covers exactly what lib/victron.js WRITABLE admits, and
-    // the words say so.
-    expect(schema.properties.allowSwitches.description).toBe(
-      'Let your hub switch this GX\'s relay outputs and set your MultiPlus or Quattro\'s mode, and nothing else. Off by default.'
-    )
+    // The hidden fields keep theirs, for whoever unhides one.
+    for (const key of ['localAddress', 'boatId', 'token']) expect(schema.properties[key].description).not.toBe('')
     // Nothing is required by the form: a connected boat has no code to enter,
     // and its page must still save a switch.
     expect(schema.required).toBeUndefined()
   })
 
-  test('the uiSchema hides the boat ID, the token and the local hub address: the owner sees the code and the switches', () => {
+  test('the uiSchema hides the boat ID, the token and the local hub address, and keeps the code\'s field narrow: the owner sees the code and the switches', () => {
     expect(plugin(fakeApp()).uiSchema).toEqual({
+      code: { 'ui:style': { maxWidth: '10em' } },
       localAddress: { 'ui:widget': 'hidden' },
       boatId: { 'ui:widget': 'hidden' },
       token: { 'ui:widget': 'hidden' }

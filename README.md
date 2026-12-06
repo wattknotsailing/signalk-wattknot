@@ -130,6 +130,15 @@ said when the plugin starts.
 | Send Victron data | yes, on by default | Off: the Victron feed never opens D-Bus or dials the MQTT door. |
 | Allow switches | yes, **off** by default | On: the hub may switch the GX's relay outputs and set a MultiPlus or Quattro's mode, and nothing else — a `W/` write to one of those two paths becomes one D-Bus `SetValue`; any other path is refused. Off: every write is refused and logged, and the hub is told so it shows those controls read-only. |
 
+**The page says as little as it can** (Caspar, 2026-12-06, on seeing it).
+What an owner sees has a title and nothing under it; the status line above
+the form says what to do. "Allow switches" alone keeps one sentence, "Lets
+Wattknot switch your relays and set your inverter's mode.", because it is
+the owner's consent. The code's field is kept narrow where Signal K lets a
+plugin say so (`ui:style`, its settings form from 2.24; full width before).
+Its length is not capped: the form would refuse a code pasted with a stray
+space, in its own words, and the plugin ignores spaces anyway.
+
 Rows in that order. A choice-of-target control that showed only one address
 was tried and rejected; the two plain fields stay, with the rule enforced at
 start.

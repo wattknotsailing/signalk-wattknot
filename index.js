@@ -167,16 +167,22 @@ const PAIRING = {
 // did. "Allow switches" is the other way round — off, and missing reads as
 // off — because it lets the hub operate the boat's equipment
 // (protocol/mqtt-producer.md §2 "W/ writes"): the owner says yes once, here,
-// where Signal K's own login stands between the setting and the internet. Its
-// words name exactly what lib/victron.js WRITABLE admits, so the owner is told
-// the whole of what the yes allows.
+// where Signal K's own login stands between the setting and the internet.
+//
+// The page says as little as it can (Caspar, 2026-12-06, on seeing it: the
+// owner does not need the explaining). What the owner sees carries a title
+// and no description: the title says what it is, and the status line above
+// the form says what to do. The one exception is "Allow switches", which
+// keeps a single sentence because it is the owner's consent: it names what
+// lib/victron.js WRITABLE admits, in their words, so they are told what the
+// yes allows. The hidden fields keep their descriptions, for whoever
+// unhides one.
 const schema = {
   type: 'object',
   properties: {
     code: {
       type: 'string',
-      title: 'Wattknot code',
-      description: 'The 6-digit code shown in your Wattknot setup. Leave it as it is once your boat is connected.'
+      title: 'Wattknot code'
     },
     localAddress: {
       type: 'string',
@@ -198,20 +204,17 @@ const schema = {
     sendN2k: {
       type: 'boolean',
       title: 'Send NMEA 2000 data',
-      description: 'Send this boat\'s NMEA 2000 network to your hub.',
       default: true
     },
     sendVictron: {
       type: 'boolean',
       title: 'Send Victron data',
-      description: 'Send this Victron GX device\'s system data to your hub: batteries, solar, inverter and the rest.',
       default: true
     },
     allowSwitches: {
       type: 'boolean',
       title: 'Allow switches',
-      description: 'Let your hub switch this GX\'s relay outputs and set your MultiPlus or Quattro\'s mode, ' +
-        'and nothing else. Off by default.',
+      description: 'Lets Wattknot switch your relays and set your inverter\'s mode.',
       default: false
     }
   }
@@ -615,7 +618,16 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     // have only confuses. A hidden field keeps its saved value through a
     // Submit, which is what leaves a boat connected by hand connected. Delete
     // an entry to show its field again (a dev hub on the boat's own network).
+    //
+    // The code's field is kept to the width of what goes in it, where Signal
+    // K lets a plugin say so: its settings form from 2.24 (rjsf 5) puts
+    // `ui:style` on the field, and the form before it (rjsf 1) ignores the
+    // key and draws the field full width. Read in Signal K's source at 2.13
+    // and 2.27. The length is not capped: a cap is enforced by the form as a
+    // validation error in its own words, and would refuse a code pasted with
+    // a stray space, which the plugin itself ignores.
     uiSchema: {
+      code: { 'ui:style': { maxWidth: '10em' } },
       localAddress: { 'ui:widget': 'hidden' },
       boatId: { 'ui:widget': 'hidden' },
       token: { 'ui:widget': 'hidden' }
