@@ -239,9 +239,9 @@ describe('plugin shape (Signal K plugin API, README "Settings")', () => {
   test('the uiSchema hides the boat ID, the token and the local hub address, and keeps the code\'s field narrow: the owner sees the code and the switches', () => {
     expect(plugin(fakeApp()).uiSchema).toEqual({
       code: { 'ui:style': { maxWidth: '10em' } },
-      localAddress: { 'ui:widget': 'hidden' },
-      boatId: { 'ui:widget': 'hidden' },
-      token: { 'ui:widget': 'hidden' }
+      localAddress: { 'ui:widget': 'hidden', 'ui:style': { display: 'none' } },
+      boatId: { 'ui:widget': 'hidden', 'ui:style': { display: 'none' } },
+      token: { 'ui:widget': 'hidden', 'ui:style': { display: 'none' } }
     })
   })
 })

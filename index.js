@@ -177,6 +177,18 @@ const PAIRING = {
 // lib/victron.js WRITABLE admits, in their words, so they are told what the
 // yes allows. The hidden fields keep their descriptions, for whoever
 // unhides one.
+// How a field is kept off the page, and it takes both keys. The hidden widget
+// alone is enough for Signal K's settings form before 2.24 (rjsf 1), which
+// then draws nothing but the hidden input. The form from 2.24 has a field
+// template of its own that draws every field's title and description around
+// whatever widget it is given, hidden or not — so a "hidden" field showed its
+// title and description with no box (Caspar, 2026-12-06, on 0.3.0 in a test
+// Signal K; the local hub address had been showing this way since it was
+// hidden). That template does put `ui:style` on the field's wrapper, so the
+// wrapper is not displayed. Either way the value stays in the form's data and
+// goes back with a Submit.
+const HIDDEN = { 'ui:widget': 'hidden', 'ui:style': { display: 'none' } }
+
 const schema = {
   type: 'object',
   properties: {
@@ -628,9 +640,9 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     // a stray space, which the plugin itself ignores.
     uiSchema: {
       code: { 'ui:style': { maxWidth: '10em' } },
-      localAddress: { 'ui:widget': 'hidden' },
-      boatId: { 'ui:widget': 'hidden' },
-      token: { 'ui:widget': 'hidden' }
+      localAddress: HIDDEN,
+      boatId: HIDDEN,
+      token: HIDDEN
     },
     start,
     stop
