@@ -9,7 +9,7 @@ hub. It is the N2K producer for Wattknot's cloud tier: a boat with a Victron
 GX (or any Signal K server with a CAN connection) and no Wattknot gateway on
 board.
 
-Both feeds were accepted on a Cerbo GX against a hub through the cloud. Six source files, each with its tests
+Both feeds were accepted on a Cerbo GX against a hub through the cloud. Seven source files, each with its tests
 beside it, at 100% coverage. "Installing" below is for an owner; the rest of
 this README is the design and the developer documentation.
 
@@ -17,8 +17,8 @@ this README is the design and the developer documentation.
 
 You need a Signal K server with the boat's NMEA 2000 bus connected to it — on
 a Victron GX that is Venus OS Large with Signal K enabled and a CAN
-connection configured — and a Wattknot hub reachable through the cloud. The
-hub's **Boat ID** and **Token** come from Wattknot when the hub is set up.
+connection configured — and your Wattknot setup open on a phone or laptop,
+showing its 6-digit code.
 
 The server must run on **Node 20 or newer** (`engines` in `package.json`;
 Venus OS Large 3.85 ships Node 24, and `node -v` on the GX tells you). From
@@ -30,10 +30,21 @@ its timeout on every attempt. The first beta boat was exactly that
 
 1. In Signal K, open **Appstore**, search for *Wattknot*, and install
    **signalk-wattknot**. Restart the server if it asks.
-2. Open **Server → Plugin Config → Wattknot Plugin**. Paste the Boat ID and
-   the Token, and submit. The plugin starts on its own.
+2. Open **Server → Plugin Config → Wattknot Plugin**. Type the code Wattknot
+   is showing into **Wattknot code**, and submit. The plugin starts on its
+   own.
 3. The plugin's status line should read `N2K: connected · Victron:
-   connected` within a few seconds, and the hub shows the boat's signals.
+   connected` within a few seconds, and Wattknot moves on by itself.
+
+A code works once and for ten minutes; Wattknot replaces it when it runs
+out, so use the one on the screen. If the plugin says *That code didn't
+work*, type the code Wattknot is showing now. Once connected, leave the
+code where it is: the plugin remembers the connection it stood for, and a
+restart does not need a new one.
+
+A boat connected before 0.3.0, with a Boat ID and Token, stays connected
+through the update with nothing to do. Its settings page shows an empty
+**Wattknot code**; leave it empty.
 
 Leave **Allow switches** off unless you want Wattknot to operate your
 inverter, charger or relays from its own switch controls; everything else is
@@ -98,24 +109,42 @@ store.
 
 ## Settings
 
-Six settings; five on Signal K's plugin configuration page, the local hub
-address hidden for now (a `uiSchema` entry in `index.js`: every boat the
-plugin is installed on today reaches its hub through the cloud, and a field
-about a network the owner does not have only confuses). The setting, its
-code and its tests stay; delete that entry to show it again.
+Seven settings; four on Signal K's plugin configuration page — the code and
+the three switches. The local hub address, the Boat ID and the Token are
+hidden (`uiSchema` entries in `index.js`): an owner enters a code and never
+sees what it stands for, and every boat the plugin is installed on today
+reaches its hub through the cloud. The three stay settings, with their code
+and tests: a boat connected before 0.3.0 has its Boat ID and Token saved
+there and runs on them untouched (a hidden field keeps its value through a
+Submit), and they are how an operator connects a plugin by hand. Delete an
+entry to show its field again. The form requires nothing; what is missing is
+said when the plugin starts.
 
-| Field | Required | Meaning |
+| Field | Shown | Meaning |
 |---|---|---|
+| Wattknot code | yes | The 6-digit code from the owner's Wattknot setup, spaces ignored. Swapped once at the relay for the Boat ID and Token (`docs/n2k-stream.md` §6.1 "Pairing"), which are kept in `pairing.json` in the plugin's data directory, not written back here. |
 | Local hub address | no | `host` or `host:port` of a hub on the boat's own network, port 80 when omitted. When set, the plugin dials `ws://<address>/api/n2k/stream` instead of the cloud. A pasted scheme or path is refused, not stripped: silently turning `wss://` into `ws://` would dial in clear. Empty means cloud. |
-| Boat ID | unless a local address is set | The hub's device id, held to the shape of one DNS label. The plugin builds `wss://<boat id>.api.wattknot.app/api/n2k/stream` from it. |
-| Token | yes | The hub's producer token, in plain text. Sent as a bearer header, never in the URL. |
-| Send NMEA 2000 data | no, on by default | Off: the N2K feed never dials, taps nothing and writes no heartbeat. |
-| Send Victron data | no, on by default | Off: the Victron feed never opens D-Bus or dials the MQTT door. |
-| Allow switches | no, **off** by default | On: the hub may switch the GX's relay outputs and set a MultiPlus or Quattro's mode, and nothing else — a `W/` write to one of those two paths becomes one D-Bus `SetValue`; any other path is refused. Off: every write is refused and logged, and the hub is told so it shows those controls read-only. |
+| Boat ID | no | The hub's device id, held to the shape of one DNS label. The plugin builds `wss://<boat id>.api.wattknot.app/api/n2k/stream` from it. |
+| Token | no | The hub's producer token, in plain text. Sent as a bearer header, never in the URL. |
+| Send NMEA 2000 data | yes, on by default | Off: the N2K feed never dials, taps nothing and writes no heartbeat. |
+| Send Victron data | yes, on by default | Off: the Victron feed never opens D-Bus or dials the MQTT door. |
+| Allow switches | yes, **off** by default | On: the hub may switch the GX's relay outputs and set a MultiPlus or Quattro's mode, and nothing else — a `W/` write to one of those two paths becomes one D-Bus `SetValue`; any other path is refused. Off: every write is refused and logged, and the hub is told so it shows those controls read-only. |
 
 Rows in that order. A choice-of-target control that showed only one address
 was tried and rejected; the two plain fields stay, with the rule enforced at
 start.
+
+**Where the connection comes from (0.3.0).** At start, in this order: a code
+the plugin has not swapped yet is swapped, and wins over everything, because
+it is how an owner whose hub now refuses the old token puts it right; with
+no code, a Boat ID, Token or local hub address in the settings is used as
+before; otherwise the pairing kept from the last swap; otherwise the plugin's
+error asks for a code. The code stays in the settings after it is used, and
+the plugin does not rewrite its own settings: the settings page an owner
+has open would send the old form back on the next Submit and undo it. A
+refused code (unknown, expired, used) is the plugin's error and is not tried
+again; a relay that cannot be reached is status, tried again every 30 s.
+Neither the code nor the token is ever logged.
 
 **The switches (0.1.6).** Each feed can be switched off on its own, because
 a boat may get one of them from elsewhere: N2K from another producer on the
@@ -171,6 +200,12 @@ Victron feed's three are in their own section below):
 | `lib/stream.js` | Frames in, bytes out. Fast-packet reassembly, Actisense encoding, the heartbeat line and its counters, and the fast-packet rule built from the canboat table plus the proprietary ranges. Pure: no I/O, a `clock` injected for `up`. Written from the contract alone and checked byte for byte against a reference capture (39,455 messages identical). Writes within one 50 ms window leave as ONE WebSocket message (`BATCH_MS`, §6.1 "Carriage": boundaries carry no meaning), a tenth of the TLS records a message-per-frame cost on a Starlink uplink, and 50 ms of staleness against the one second the busy cap accepts; a batch the link refuses counts every write in it. A fast packet whose next frame has not come within 2 s (`PARTIAL_MS`) is expired, measured from its latest frame on the injected clock, so a lost message is never completed with a later message's bytes and the partials map stays bounded. |
 | `lib/connection.js` | The carrier. Builds the address from settings, dials with the token, writes bytes with the drop rule, reports `busy` / `down` back so the stream can count, redials, delivers command lines. Knows nothing about N2K: a later Victron feed reuses it as is. |
 | `index.js` | Signal K glue only. Plugin id, name, settings schema, `start`/`stop`, wiring the tap into the stream and the stream into the connection, the hub's commands, and the status line — `N2K: <state> · Victron: <state> · N frames/s · dropped N slow link, N no link`, each link its state and nothing else (the address is in the settings; a link switched off reads `off`, and with N2K off there are no counters); the dropped counts run from the moment the link first came up (frames dropped while still dialling after a start are the restart's price, not the link's health) while the heartbeat's own counters stay since-start as §5 defines them; one line, because Signal K's plugin page collapses line breaks. Each `start` makes a run record and every handler checks it is still the current one, so a stopped instance's stragglers are inert: the rest of a message after a `reboot`, an emit already in flight. The CAN tap runs inside the server's own emit, so a frame that throws is caught — the first logged at error, the streak's count at debug when it ends — and never reaches Signal K's N2K pipeline. |
+
+The owner's code is a fourth, `lib/pairing.js`: the swap at the relay
+(`docs/n2k-stream.md` §6.1 "Pairing") and the file the result is kept in,
+`pairing.json` in the data directory Signal K gives the plugin, written whole
+to a temporary name and renamed. It decides nothing about when to swap;
+`index.js` does, at start ("Where the connection comes from" above).
 
 ## Dependencies
 

@@ -13,6 +13,7 @@
 // line, and keeping the two feeds independent: a failure in one never touches
 // the other, and the owner can switch either off.
 
+const fs = require('fs')
 const timers = require('timers')
 const { performance } = require('perf_hooks')
 const WebSocket = require('ws')
@@ -24,6 +25,7 @@ const { createConnection, addressFor, credentialFrom, MQTT_PATH } = require('./l
 const { createVenus, NO_GX } = require('./lib/venus')
 const { createRenderer, createMatcher } = require('./lib/victron')
 const { createFeed } = require('./lib/feed')
+const { createPairing, codeFrom } = require('./lib/pairing')
 const { name: PACKAGE_NAME, version: PACKAGE_VERSION } = require('./package.json')
 
 // The Victron feed retries from scratch after D-Bus fails — the bus daemon
@@ -129,25 +131,53 @@ function createStreak ({ first, repeat, ended }) {
   return { note, end }
 }
 
+// A code the relay could not be asked about (no internet yet, or too many
+// tries from this address) is asked about again after this long. A code lives
+// ten minutes and an address is allowed thirty tries in ten, so one try every
+// 30 s stays inside the allowance for the code's whole life; when the code
+// dies the relay's answer becomes a refusal, which is final, so the retrying
+// ends by itself.
+const PAIR_RETRY_MS = 30000
+
+// What the owner reads while the plugin has no boat ID and token to dial
+// with (lib/pairing.js). The two that need them to do something are shown as
+// the plugin's error, in red; the passing states are status.
+const PAIRING = {
+  none: 'Enter the code shown in your Wattknot setup.',
+  refused: 'That code didn\'t work. Enter the code Wattknot is showing now.',
+  swapping: 'Connecting to Wattknot',
+  unreachable: `Couldn't reach Wattknot. Trying again in ${PAIR_RETRY_MS / 1000} s.`,
+  limited: `Too many tries. Trying again in ${PAIR_RETRY_MS / 1000} s.`
+}
+
 // Shown in Signal K's plugin configuration page, for the boat owner (README
-// "Settings"), in this order: the two addresses, of which one is filled, the
-// token, then one switch per feed. Only the token is always required: the boat
-// ID is required only when no local hub address is set, which a schema cannot
-// say simply, so addressFor() decides it at start and the message reaches the
-// owner as the plugin error. The token is shown in plain text: the owner
-// pastes it once and needs to see what was pasted. The feed switches default
-// on, and one missing from saved settings reads as on (see start), so an
-// upgrade from before they existed runs both feeds as it did. "Allow
-// switches" is the other way round — off, and missing reads as off — because
-// it lets the hub operate the boat's equipment (protocol/mqtt-producer.md §2
-// "W/ writes"): the owner says yes once, here, where Signal K's own login
-// stands between the setting and the internet. Its words name exactly what
-// lib/victron.js WRITABLE admits, so the owner is told the whole of what the
-// yes allows.
+// "Settings"): the code from their Wattknot setup, then one switch per feed.
+// Nothing is required by the form: a boat that is already connected has no
+// code to enter, and an empty page must still save its switches. What is
+// missing is said at start, as the plugin's error (see start).
+//
+// The boat ID and token are what the code is swapped for (lib/pairing.js), and
+// the page hides them, with the local hub address (uiSchema below). They stay
+// settings because a boat connected before 0.3.0 has them saved here and runs
+// on them untouched, and because they are how an operator connects a plugin by
+// hand.
+//
+// The feed switches default on, and one missing from saved settings reads as
+// on (see start), so an upgrade from before they existed runs both feeds as it
+// did. "Allow switches" is the other way round — off, and missing reads as
+// off — because it lets the hub operate the boat's equipment
+// (protocol/mqtt-producer.md §2 "W/ writes"): the owner says yes once, here,
+// where Signal K's own login stands between the setting and the internet. Its
+// words name exactly what lib/victron.js WRITABLE admits, so the owner is told
+// the whole of what the yes allows.
 const schema = {
   type: 'object',
-  required: ['token'],
   properties: {
+    code: {
+      type: 'string',
+      title: 'Wattknot code',
+      description: 'The 6-digit code shown in your Wattknot setup. Leave it as it is once your boat is connected.'
+    },
     localAddress: {
       type: 'string',
       title: 'Local hub address',
@@ -198,7 +228,7 @@ const schema = {
  * @param {{ now: () => number }} deps.clock  milliseconds, monotonic
  * @param {() => Array<{ PGN: number, Type: string }>} deps.getPGNs  the canboat table
  */
-function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMqtt, wallClock }) {
+function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMqtt, wallClock, fs, fetch }) {
   // The running instance, or null. Each start() makes a new record and every
   // handler it creates checks that its record is still this one, so a stopped
   // instance's handlers are inert even when called through a reference taken
@@ -233,6 +263,8 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     // the heartbeat's own counters stay since-start, as §5 defines them.
     // refusals: the hub's refused writes, logged on change (see write()).
     const run = {
+      sendN2k,
+      sendVictron,
       text: sendN2k ? '' : 'off',
       refused: false,
       victronText: 'off',
@@ -245,31 +277,86 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
       }),
       base: null,
       stream: null,
-      timer: null
+      timer: null,
+      pairTimer: null
     }
-    // Both feeds dial the same host with the same token, so either one on
-    // needs both settings good. A settings error: say what is wrong and open
-    // nothing. The owner fixes the field and saves, and Signal K starts us
-    // again. With both feeds off nothing is dialled, so nothing is checked.
-    let token = null
-    if (sendN2k || sendVictron) {
-      try {
-        addressFor(settings)
-        token = credentialFrom(settings.token)
-      } catch (error) {
-        app.setPluginError(error.message)
-        return
-      }
+    current = run
+    // With both feeds off nothing is dialled, so nothing is asked for or
+    // checked: the owner sees that both are off.
+    if (!sendN2k && !sendVictron) {
+      report(run, statusLine(run, null))
+      return
     }
 
-    current = run
-    if (sendN2k) startN2k(run, settings, token)
+    // Where the boat ID and token come from (lib/pairing.js), in this order:
+    //   1. A code the plugin has not swapped yet: swap it, and run on what
+    //      comes back. This is first so that a new code always wins — it is
+    //      how an owner whose hub now refuses the old token puts it right.
+    //   2. No code, and a boat ID, token or local hub address in the settings:
+    //      those, as before 0.3.0. A boat connected by hand, then or since.
+    //   3. The pairing saved from the last swap: the code in the settings is
+    //      the one already swapped, or it has been cleared.
+    //   4. Nothing: ask for a code.
+    const pairing = createPairing({ dir: app.getDataDirPath(), fs, fetch })
+    const code = codeFrom(settings.code)
+    const saved = pairing.read()
+    if (code !== '' && (saved === null || saved.code !== code)) {
+      pair(run, pairing, settings, code)
+    } else if (code === '' && setByHand(settings)) {
+      begin(run, settings)
+    } else if (saved !== null) {
+      begin(run, { ...settings, boatId: saved.boatId, token: saved.token })
+    } else {
+      app.setPluginError(PAIRING.none)
+    }
+  }
+
+  // Swap the owner's code at the relay, then run on what it gives. A refusal
+  // is final and the owner's to fix: the code is wrong, expired or used.
+  // Anything else passes, so it is tried again (PAIR_RETRY_MS). A stop, or a
+  // restart with other settings, makes the answer nobody's: `run` is no
+  // longer current and the timer is cleared (stop).
+  function pair (run, pairing, settings, code) {
+    run.pairTimer = null
+    app.setPluginStatus(PAIRING.swapping)
+    pairing.swap(code).then((result) => {
+      if (run !== current) return
+      if (result.ok) {
+        // Unsaved, the pairing is good until the next restart, which will
+        // find a used code and ask for a new one. Said in the log, where
+        // whoever is asked why can find it.
+        if (!result.saved) app.error(`pairing could not be saved (${result.error}); a new code will be needed after a restart`)
+        begin(run, { ...settings, boatId: result.boatId, token: result.token })
+        return
+      }
+      if (result.reason === 'refused') {
+        app.setPluginError(PAIRING.refused)
+        return
+      }
+      app.setPluginStatus(PAIRING[result.reason])
+      run.pairTimer = timers.setTimeout(() => pair(run, pairing, settings, code), PAIR_RETRY_MS)
+    })
+  }
+
+  // Both feeds dial the same host with the same token, so either one on needs
+  // both good. A settings error: say what is wrong and open nothing. The owner
+  // fixes it and saves, and Signal K starts us again.
+  function begin (run, settings) {
+    let token
+    try {
+      addressFor(settings)
+      token = credentialFrom(settings.token)
+    } catch (error) {
+      app.setPluginError(error.message)
+      return
+    }
+    if (run.sendN2k) startN2k(run, settings, token)
     // The Victron feed, beside the stream and independent of it.
-    if (sendVictron) startVictron(run, settings, token)
-    if (sendN2k || sendVictron) run.timer = timers.setInterval(() => tick(run), HEARTBEAT_MS)
+    if (run.sendVictron) startVictron(run, settings, token)
+    run.timer = timers.setInterval(() => tick(run), HEARTBEAT_MS)
     // With N2K on, its connection reports from the first dial; otherwise the
     // owner sees which feeds are off from the start, not a second later.
-    if (!sendN2k) report(run, statusLine(run, null))
+    if (!run.sendN2k) report(run, statusLine(run, null))
   }
 
   // Once a second: the N2K heartbeat (§4) when that feed is on, and the status
@@ -292,6 +379,7 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     const run = current
     current = null
     if (run.timer !== null) timers.clearInterval(run.timer)
+    if (run.pairTimer !== null) timers.clearTimeout(run.pairTimer)
     if (run.stream !== null) stopN2k(run)
     if (run.victron) stopVictron(run.victron)
   }
@@ -520,15 +608,29 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     name: 'Wattknot Plugin',
     description: 'Streams this boat\'s NMEA 2000 bus and Victron system to your Wattknot hub',
     schema,
-    // The local hub address is hidden from the settings page for now: every
-    // boat the plugin is installed on today reaches its hub through the cloud,
-    // and a third field asking about a network the owner does not have only
-    // confuses. The setting, its code and its tests stay; delete this entry to
-    // show it again (a dev hub on the boat's own network).
-    uiSchema: { localAddress: { 'ui:widget': 'hidden' } },
+    // Hidden from the settings page, and still settings (see schema). The boat
+    // ID and token: the owner enters a code and never sees either. The local
+    // hub address: every boat the plugin is installed on today reaches its hub
+    // through the cloud, and a field asking about a network the owner does not
+    // have only confuses. A hidden field keeps its saved value through a
+    // Submit, which is what leaves a boat connected by hand connected. Delete
+    // an entry to show its field again (a dev hub on the boat's own network).
+    uiSchema: {
+      localAddress: { 'ui:widget': 'hidden' },
+      boatId: { 'ui:widget': 'hidden' },
+      token: { 'ui:widget': 'hidden' }
+    },
     start,
     stop
   }
+}
+
+// Whether the settings carry a connection entered by hand: any of the three
+// hidden fields filled. What is filled may still be wrong or half there, and
+// begin() says so; this only decides that the settings, not a code, are what
+// the owner or operator meant.
+function setByHand ({ boatId, token, localAddress }) {
+  return [boatId, token, localAddress].some((value) => typeof value === 'string' && value.trim() !== '')
 }
 
 // What the owner reads on Signal K's plugin page: each link's state, named
@@ -560,7 +662,8 @@ function statusLine ({ text, victronText, base, refused }, counters) {
 // carries unix seconds (mqtt-producer.md §2).
 const PRODUCTION = {
   WebSocket, timers, clock: performance, getPGNs,
-  dbus, connectMqtt: mqtt.connect, wallClock: Date
+  dbus, connectMqtt: mqtt.connect, wallClock: Date,
+  fs, fetch
 }
 
 /** The plugin as Signal K loads it: one argument, the server's app. */

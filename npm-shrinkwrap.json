@@ -1,12 +1,12 @@
 {
   "name": "signalk-wattknot",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "signalk-wattknot",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "license": "Apache-2.0",
       "dependencies": {
         "@canboat/pgns": "^6.0.2",

@@ -6,6 +6,9 @@
 // redial timers and the clock are injected and driven by hand, except in the
 // one test that runs the production wiring as Signal K would.
 
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
 const http = require('http')
 const { EventEmitter } = require('events')
 const { WebSocket, WebSocketServer } = require('ws')
@@ -23,6 +26,18 @@ const RAW = 'canboatjs:rawoutput'
 // Before the link first comes up there is no dropped part (txd/txl null).
 const status = (text, rx, txd = null, txl = null, victron = 'off') =>
   `${text} · Victron: ${victron} · ${rx} frames/s` + (txd === null ? '' : ` · dropped ${txd} slow link, ${txl} no link`)
+
+const dirs = []
+
+function tempDir () {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wattknot-plugin-'))
+  dirs.push(dir)
+  return dir
+}
+
+// The relay as most tests need it: never asked. A test that pairs brings its
+// own (fakeRelay).
+const noFetch = () => { throw new Error('this test should not reach the relay') }
 
 // A Signal K app as the plugin sees it: an emitter for the tap, and the two
 // reporting calls recorded in order.
@@ -43,6 +58,10 @@ function fakeApp () {
     },
     setPluginStatus (text) { app.statuses.push(text) },
     setPluginError (text) { app.errors.push(text) },
+    // Signal K gives every plugin a data directory of its own; the pairing
+    // lives there (lib/pairing.js). A real one, empty, removed after the test.
+    dataDir: tempDir(),
+    getDataDirPath: () => app.dataDir,
     // Signal K's plugin logging: debug to the server's debug log, error to its
     // error log. Recorded so a test can assert what the owner would find there.
     logged: [],
@@ -139,11 +158,11 @@ const received = (record) => Buffer.concat(record.messages.map((m) => m.data))
 
 // A plugin with recording app, hand-driven timers and clock, and the real
 // ws client and canboat table unless a test swaps one.
-function setup ({ WebSocket: Socket = WebSocket } = {}) {
+function setup ({ WebSocket: Socket = WebSocket, fetch = noFetch } = {}) {
   const app = fakeApp()
   const timers = fakeTimers()
   const clock = { t: 0, reads: 0, now: () => { clock.reads++; return clock.t } }
-  const instance = createPlugin(app, { WebSocket: Socket, timers, clock, getPGNs })
+  const instance = createPlugin(app, { WebSocket: Socket, timers, clock, getPGNs, fs, fetch })
   plugins.push(instance)
   return { app, timers, clock, instance }
 }
@@ -159,6 +178,7 @@ async function connected () {
 
 afterEach(async () => {
   for (const instance of plugins.splice(0)) instance.stop()
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
   for (const hub of servers.splice(0)) {
     for (const { ws } of hub.accepted) ws.terminate()
     hub.wss.close()
@@ -188,16 +208,22 @@ describe('plugin shape (Signal K plugin API, README "Settings")', () => {
     expect(typeof instance.stop).toBe('function')
   })
 
-  test('the settings are the local hub address, boat ID and token, one switch per feed, both on, and "Allow switches", off', () => {
+  test('the settings are the Wattknot code, the three connection fields, one switch per feed, both on, and "Allow switches", off', () => {
     const { schema } = plugin(fakeApp())
     expect(schema.type).toBe('object')
-    // Row order on the page: the two addresses, the token, then the switches.
-    expect(Object.keys(schema.properties)).toEqual(['localAddress', 'boatId', 'token', 'sendN2k', 'sendVictron', 'allowSwitches'])
+    // Row order on the page: the code, then (hidden) the connection it stands
+    // for, then the switches.
+    expect(Object.keys(schema.properties)).toEqual(['code', 'localAddress', 'boatId', 'token', 'sendN2k', 'sendVictron', 'allowSwitches'])
     for (const field of Object.values(schema.properties)) {
       expect(field.title).not.toBe('')
       expect(field.description).not.toBe('')
     }
-    for (const key of ['localAddress', 'boatId', 'token']) expect(schema.properties[key].type).toBe('string')
+    for (const key of ['code', 'localAddress', 'boatId', 'token']) expect(schema.properties[key].type).toBe('string')
+    expect(schema.properties.code).toEqual({
+      type: 'string',
+      title: 'Wattknot code',
+      description: 'The 6-digit code shown in your Wattknot setup. Leave it as it is once your boat is connected.'
+    })
     expect(schema.properties.sendN2k).toMatchObject({ type: 'boolean', title: 'Send NMEA 2000 data', default: true })
     expect(schema.properties.sendVictron).toMatchObject({ type: 'boolean', title: 'Send Victron data', default: true })
     expect(schema.properties.allowSwitches).toMatchObject({ type: 'boolean', title: 'Allow switches', default: false })
@@ -206,12 +232,17 @@ describe('plugin shape (Signal K plugin API, README "Settings")', () => {
     expect(schema.properties.allowSwitches.description).toBe(
       'Let your hub switch this GX\'s relay outputs and set your MultiPlus or Quattro\'s mode, and nothing else. Off by default.'
     )
-    // The boat ID is not required by the form: a local address makes it unnecessary.
-    expect(schema.required).toEqual(['token'])
+    // Nothing is required by the form: a connected boat has no code to enter,
+    // and its page must still save a switch.
+    expect(schema.required).toBeUndefined()
   })
 
-  test('the uiSchema hides only the local hub address; the token stays plain text, the rest is the schema as written', () => {
-    expect(plugin(fakeApp()).uiSchema).toEqual({ localAddress: { 'ui:widget': 'hidden' } })
+  test('the uiSchema hides the boat ID, the token and the local hub address: the owner sees the code and the switches', () => {
+    expect(plugin(fakeApp()).uiSchema).toEqual({
+      localAddress: { 'ui:widget': 'hidden' },
+      boatId: { 'ui:widget': 'hidden' },
+      token: { 'ui:widget': 'hidden' }
+    })
   })
 })
 
@@ -314,10 +345,16 @@ describe('settings errors', () => {
     expect(app.attached).toEqual([])
   })
 
-  test('start() with no settings at all is a settings error, not a crash', () => {
+  test('start() with no settings at all asks for a code, and is not a crash', () => {
     const { app, instance } = setup()
     instance.start(undefined)
-    expect(app.errors).toEqual(['Boat ID is required when no local hub address is set'])
+    instance.start({})
+    expect(app.errors).toEqual([
+      'Enter the code shown in your Wattknot setup.',
+      'Enter the code shown in your Wattknot setup.'
+    ])
+    expect(app.statuses).toEqual([])
+    expect(app.attached).toEqual([])
   })
 
   test('a failed start leaves nothing for stop() to undo', () => {
@@ -625,7 +662,7 @@ describe('refusals are the plugin error, not status (§6.1 "Refusals")', () => {
     instance.start({ token: TOKEN, localAddress: hub.localAddress })
     await until(() => app.errors.length === 1)
 
-    const refusedText = 'N2K: refused: HTTP 401 (bad or missing token); redialling in 5 s'
+    const refusedText = 'N2K: refused: HTTP 401 (token refused: enter a new code from your Wattknot setup); redialling in 5 s'
     expect(app.statuses).toEqual(['N2K: connecting'])
     expect(app.errors).toEqual([refusedText])
 
@@ -657,6 +694,251 @@ describe('refusals are the plugin error, not status (§6.1 "Refusals")', () => {
     timers.tick()
     expect(app.statuses.at(-1)).toBe(status('N2K: connected', 0, 0, 0))
     expect(app.errors).toHaveLength(1)
+  })
+})
+
+// The owner's code, swapped for the boat ID and token (lib/pairing.js). The
+// relay is a hand-driven fetch answering real Response objects; the data
+// directory is real; the hub is the loopback one, reached through the local
+// hub address so the token the relay gave can be seen arriving.
+describe('pairing: the code from Wattknot instead of a boat ID and token', () => {
+  const CODE = '482913'
+  const PAIRED = { boatId: 'a1b2c3', token: 'paired-token-456' }
+  const PAIR_RETRY_MS = 30000
+
+  const json = (status, body) => new Response(JSON.stringify(body), { status })
+
+  // Answers each swap with the next of `answers` (the last one repeats). An
+  // answer is a Response, an Error to reject with, or a function returning a
+  // promise, for a test that holds the relay's reply back.
+  function fakeRelay (...answers) {
+    const relay = { calls: [] }
+    relay.fetch = async (url, options) => {
+      relay.calls.push({ url, body: JSON.parse(options.body) })
+      const answer = answers.length > 1 ? answers.shift() : answers[0]
+      if (answer instanceof Error) throw answer
+      return typeof answer === 'function' ? answer() : answer.clone()
+    }
+    return relay
+  }
+
+  // A socket that records what it was asked to dial and never connects, for
+  // the cloud address: no test resolves a real hostname.
+  function recording () {
+    const dialled = []
+    class Socket extends EventEmitter {
+      constructor (address, options) {
+        super()
+        dialled.push({ address, options })
+      }
+
+      close () {}
+      terminate () {}
+    }
+    Socket.OPEN = 1
+    return { dialled, Socket }
+  }
+
+  const savedIn = (app) => JSON.parse(fs.readFileSync(path.join(app.dataDir, 'pairing.json'), 'utf8'))
+  const save = (app, pairing) => fs.writeFileSync(path.join(app.dataDir, 'pairing.json'), JSON.stringify(pairing))
+  const retries = (timers) => [...timers.timeouts.values()].filter((timer) => timer.ms === PAIR_RETRY_MS)
+  // The pending retry fires as a real timeout does: once, and it is gone.
+  function fireRetry (timers) {
+    const [id, timer] = [...timers.timeouts].find(([, pending]) => pending.ms === PAIR_RETRY_MS)
+    timers.timeouts.delete(id)
+    timer.fn()
+  }
+
+  test('a new code is swapped, kept, and the hub is dialled with the token it stood for', async () => {
+    const hub = await startHub()
+    const relay = fakeRelay(json(200, PAIRED))
+    const { app, timers, instance } = setup({ fetch: relay.fetch })
+    instance.start({ code: '482 913', localAddress: hub.localAddress })
+    expect(app.statuses).toEqual(['Connecting to Wattknot'])
+    // Nothing runs until the relay has answered.
+    expect(app.attached).toEqual([])
+    expect(timers.intervalsSet).toBe(0)
+    await until(() => app.statuses.includes('N2K: connected'))
+    expect(relay.calls).toEqual([{ url: 'https://my.wattknot.app/api/pair', body: { code: CODE } }])
+    expect(hub.accepted[0].headers.authorization).toBe(`Bearer ${PAIRED.token}`)
+    expect(savedIn(app)).toEqual({ code: CODE, ...PAIRED })
+    expect(app.errors).toEqual([])
+    expect(timers.intervalsSet).toBe(1)
+  })
+
+  test('the boat ID that came back is the address dialled', async () => {
+    const relay = fakeRelay(json(200, PAIRED))
+    const { dialled, Socket } = recording()
+    const { instance } = setup({ WebSocket: Socket, fetch: relay.fetch })
+    instance.start({ code: CODE })
+    await until(() => dialled.length === 1)
+    expect(dialled[0].address).toBe('wss://a1b2c3.api.wattknot.app/api/n2k/stream')
+    expect(dialled[0].options.headers).toEqual({ Authorization: `Bearer ${PAIRED.token}` })
+  })
+
+  test('a restart with the same code runs on what was kept: a code is never swapped twice', async () => {
+    const { dialled, Socket } = recording()
+    const { app, instance } = setup({ WebSocket: Socket })
+    save(app, { code: CODE, ...PAIRED })
+    instance.start({ code: '482 913' })
+    expect(dialled).toHaveLength(1)
+    expect(dialled[0].address).toBe('wss://a1b2c3.api.wattknot.app/api/n2k/stream')
+    expect(dialled[0].options.headers).toEqual({ Authorization: `Bearer ${PAIRED.token}` })
+    expect(app.errors).toEqual([])
+  })
+
+  test('a code cleared from the settings leaves the boat connected', () => {
+    const { dialled, Socket } = recording()
+    const { app, instance } = setup({ WebSocket: Socket })
+    save(app, { code: CODE, ...PAIRED })
+    instance.start({})
+    expect(dialled.map((dial) => dial.address)).toEqual(['wss://a1b2c3.api.wattknot.app/api/n2k/stream'])
+  })
+
+  test('a boat connected by hand before 0.3.0 runs on its settings, untouched, with no code and no relay', () => {
+    const { dialled, Socket } = recording()
+    const { app, instance } = setup({ WebSocket: Socket })
+    instance.start({ boatId: 'legacy1', token: TOKEN })
+    expect(dialled[0].address).toBe('wss://legacy1.api.wattknot.app/api/n2k/stream')
+    expect(dialled[0].options.headers).toEqual({ Authorization: `Bearer ${TOKEN}` })
+    expect(fs.readdirSync(app.dataDir)).toEqual([])
+  })
+
+  test('settings entered by hand, with no code, are used over a kept pairing', () => {
+    const { dialled, Socket } = recording()
+    const { app, instance } = setup({ WebSocket: Socket })
+    save(app, { code: CODE, ...PAIRED })
+    instance.start({ boatId: 'byhand', token: TOKEN })
+    expect(dialled[0].address).toBe('wss://byhand.api.wattknot.app/api/n2k/stream')
+    expect(dialled[0].options.headers).toEqual({ Authorization: `Bearer ${TOKEN}` })
+  })
+
+  test('a new code wins over settings entered by hand and over a kept pairing: it is how a refused boat is put right', async () => {
+    const relay = fakeRelay(json(200, { boatId: 'd4e5f6', token: 'new-token-789' }))
+    const { dialled, Socket } = recording()
+    const { app, instance } = setup({ WebSocket: Socket, fetch: relay.fetch })
+    save(app, { code: CODE, ...PAIRED })
+    instance.start({ code: '100 200', boatId: 'legacy1', token: TOKEN })
+    await until(() => dialled.length === 1)
+    expect(relay.calls.map((call) => call.body)).toEqual([{ code: '100200' }])
+    expect(dialled[0].address).toBe('wss://d4e5f6.api.wattknot.app/api/n2k/stream')
+    expect(dialled[0].options.headers).toEqual({ Authorization: 'Bearer new-token-789' })
+    expect(savedIn(app)).toEqual({ code: '100200', boatId: 'd4e5f6', token: 'new-token-789' })
+  })
+
+  test('a code the relay does not know is the owner\'s to fix: said in red, nothing dialled, not tried again', async () => {
+    const relay = fakeRelay(json(404, { error: 'not_found' }))
+    const { dialled, Socket } = recording()
+    const { app, timers, instance } = setup({ WebSocket: Socket, fetch: relay.fetch })
+    instance.start({ code: CODE })
+    await until(() => app.errors.length === 1)
+    expect(app.errors).toEqual(['That code didn\'t work. Enter the code Wattknot is showing now.'])
+    expect(dialled).toEqual([])
+    expect(app.attached).toEqual([])
+    expect(timers.intervalsSet).toBe(0)
+    expect(retries(timers)).toEqual([])
+    expect(relay.calls).toHaveLength(1)
+  })
+
+  test('a code that is not six digits is refused the same way, without asking the relay', async () => {
+    const { app, instance } = setup()
+    instance.start({ code: '48291' })
+    await until(() => app.errors.length === 1)
+    expect(app.errors).toEqual(['That code didn\'t work. Enter the code Wattknot is showing now.'])
+  })
+
+  test('no internet yet: says so as status, tries again every 30 s, and connects when the relay answers', async () => {
+    const hub = await startHub()
+    const relay = fakeRelay(new Error('getaddrinfo ENOTFOUND'), json(503, {}), json(200, PAIRED))
+    const { app, timers, instance } = setup({ fetch: relay.fetch })
+    instance.start({ code: CODE, localAddress: hub.localAddress })
+    const waiting = 'Couldn\'t reach Wattknot. Trying again in 30 s.'
+    await until(() => app.statuses.at(-1) === waiting)
+    expect(app.errors).toEqual([])
+    expect(retries(timers)).toHaveLength(1)
+
+    // The second try is no better; the third pairs.
+    fireRetry(timers)
+    await until(() => relay.calls.length === 2 && app.statuses.filter((text) => text === waiting).length === 2)
+    fireRetry(timers)
+    await until(() => app.statuses.includes('N2K: connected'))
+    expect(relay.calls.map((call) => call.body)).toEqual([{ code: CODE }, { code: CODE }, { code: CODE }])
+    expect(hub.accepted[0].headers.authorization).toBe(`Bearer ${PAIRED.token}`)
+    expect(app.statuses.slice(0, 5)).toEqual([
+      'Connecting to Wattknot', waiting, 'Connecting to Wattknot', waiting, 'Connecting to Wattknot'
+    ])
+  })
+
+  test('too many tries from this address: says so, and tries again', async () => {
+    const relay = fakeRelay(json(429, { error: 'rate_limited' }))
+    const { app, timers, instance } = setup({ fetch: relay.fetch })
+    instance.start({ code: CODE })
+    await until(() => app.statuses.length === 2)
+    expect(app.statuses.at(-1)).toBe('Too many tries. Trying again in 30 s.')
+    expect(app.errors).toEqual([])
+    expect(retries(timers)).toHaveLength(1)
+  })
+
+  test('stop() while waiting to try again clears the retry', async () => {
+    const relay = fakeRelay(new Error('offline'))
+    const { app, timers, instance } = setup({ fetch: relay.fetch })
+    instance.start({ code: CODE })
+    await until(() => retries(timers).length === 1)
+    instance.stop()
+    expect(retries(timers)).toEqual([])
+    expect(app.detached).toEqual([])
+  })
+
+  test('an answer that arrives after stop() is nobody\'s: nothing is dialled and nothing is said', async () => {
+    let answer
+    const relay = fakeRelay(() => new Promise((resolve) => { answer = resolve }))
+    const { dialled, Socket } = recording()
+    const { app, timers, instance } = setup({ WebSocket: Socket, fetch: relay.fetch })
+    instance.start({ code: CODE })
+    await until(() => relay.calls.length === 1)
+    instance.stop()
+    answer(json(200, PAIRED))
+    await settle()
+    expect(dialled).toEqual([])
+    expect(app.statuses).toEqual(['Connecting to Wattknot'])
+    expect(app.errors).toEqual([])
+    expect(timers.intervalsSet).toBe(0)
+  })
+
+  test('a pairing that cannot be kept still connects the boat, and the log says a new code will be needed', async () => {
+    const relay = fakeRelay(json(200, PAIRED))
+    const { dialled, Socket } = recording()
+    const { app, instance } = setup({ WebSocket: Socket, fetch: relay.fetch })
+    // A file where the data directory should be: the pairing cannot be written.
+    app.dataDir = path.join(app.dataDir, 'blocked', 'signalk-wattknot')
+    fs.writeFileSync(path.dirname(app.dataDir), '')
+    instance.start({ code: CODE })
+    await until(() => dialled.length === 1)
+    expect(dialled[0].address).toBe('wss://a1b2c3.api.wattknot.app/api/n2k/stream')
+    const errors = app.logged.filter(([level]) => level === 'error').map(([, text]) => text)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatch(/^pairing could not be saved \(.+\); a new code will be needed after a restart$/)
+    // Neither the code nor the token is ever logged.
+    expect(JSON.stringify(app.logged)).not.toContain(CODE)
+    expect(JSON.stringify(app.logged)).not.toContain(PAIRED.token)
+  })
+
+  test('what the relay gave is still checked before it is dialled', async () => {
+    const relay = fakeRelay(json(200, { boatId: 'not a label', token: 'paired-token-456' }))
+    const { dialled, Socket } = recording()
+    const { app, instance } = setup({ WebSocket: Socket, fetch: relay.fetch })
+    instance.start({ code: CODE })
+    await until(() => app.errors.length === 1)
+    expect(app.errors[0]).toMatch(/^Boat ID must be the hub's device id alone/)
+    expect(dialled).toEqual([])
+  })
+
+  test('with both feeds off nothing is asked of the relay and nothing is read', () => {
+    const { app, instance } = setup()
+    app.getDataDirPath = () => { throw new Error('not asked for') }
+    instance.start({ code: CODE, sendN2k: false, sendVictron: false })
+    expect(app.statuses).toEqual(['N2K: off · Victron: off'])
+    expect(app.errors).toEqual([])
   })
 })
 
@@ -737,7 +1019,7 @@ describe('the Victron feed', () => {
     const app = fakeApp()
     const timers = fakeTimers()
     const clock = { now: () => 0 }
-    const instance = createPlugin(app, { WebSocket, timers, clock, getPGNs, dbus: dbusFake.dbus, connectMqtt, wallClock })
+    const instance = createPlugin(app, { WebSocket, timers, clock, getPGNs, dbus: dbusFake.dbus, connectMqtt, wallClock, fs, fetch: noFetch })
     plugins.push(instance)
     return { app, timers, instance, dbusFake }
   }

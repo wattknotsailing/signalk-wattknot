@@ -198,7 +198,8 @@ The stream travels over the network only under these conditions:
   backed up, `txl` when down), so the hub only ever receives fresh data. The
   hub stamps values on arrival, so a delayed frame would arrive looking
   fresh.
-- **Producer configuration** is the hub's address plus the token. The same
+- **Producer configuration** is the hub's address plus the token, which a
+  producer gets by swapping its owner's code ("Pairing" below). The same
   producer build reaches a hub on the boat's network or in the cloud.
 
 ### The endpoint
@@ -246,10 +247,37 @@ answering. This plugin pings every 10 s and gives up when a ping is
 unanswered by the time the next is due, so a dead link is found in 10–20 s.
 It also abandons a handshake unanswered after 10 s.
 
-**Token:** one per hub, handed to the operator with the address, fixed until
-deliberately rotated. A rotation is a new value on both sides and a redial.
+**Token:** one per hub, fixed until deliberately rotated. It reaches a
+producer through "Pairing" below, with the boat id. A rotation is a new
+value at the hub, a new code for the owner, and a redial.
 
 **Open:** compression (permessage-deflate is proposed, not negotiated today).
+
+### Pairing
+
+An owner is never handed the boat id or the token. Their Wattknot hub shows a
+6-digit code while no producer is connected; they type it into the producer,
+and the producer swaps it for the two values:
+
+| | |
+|---|---|
+| Request | `POST https://my.wattknot.app/api/pair`, body `{ "code": "482913" }` as JSON |
+| `200` | `{ "boatId": "<boat id>", "token": "<token>" }` — what "The endpoint" above is dialled with |
+| `404` | The code is unknown, expired or already used. One answer for all three. Final: the same code will not work later. |
+| `429` | Too many tries from this address: thirty are allowed in ten minutes. |
+
+A code is six decimal digits, shown as `482 913`; a producer ignores the
+space. It is good for ten minutes and for **one** swap, so a producer keeps
+what it was given — a second request with the same code is a `404`. It must
+therefore never retry a `404`, and should retry anything else (no network
+yet, a `429`, a `5xx`) no faster than the allowance.
+
+This plugin keeps the pairing in a file of its own in the data directory
+Signal K gives it (`pairing.json`: the code, the boat id and the token, in
+plain text) and swaps a code only when it is not the one that file already
+holds. It asks again every 30 s while the relay cannot be reached. When the
+hub later refuses the token (`401`), the owner enters the code Wattknot is
+then showing, and the swap replaces the file.
 
 ---
 
