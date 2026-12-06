@@ -146,9 +146,37 @@ const PAIRING = {
   none: 'Enter the code shown in your Wattknot setup.',
   refused: 'That code didn\'t work. Enter the code Wattknot is showing now.',
   swapping: 'Connecting to Wattknot',
-  unreachable: `Couldn't reach Wattknot. Trying again in ${PAIR_RETRY_MS / 1000} s.`,
-  limited: `Too many tries. Trying again in ${PAIR_RETRY_MS / 1000} s.`
+  unreachable: 'Can\'t reach Wattknot. Still trying.',
+  limited: 'Too many tries. Waiting to try again.'
 }
+
+// What the owner reads once the plugin has something to dial with: one short
+// sentence, from a fixed set, that changes only when what is true changes.
+// No reason, no countdown and no counter is shown: a reason is an engineer's
+// (the server log has it), and a line that changed length every few seconds
+// wrapped differently each time and moved the page under the owner
+// (Caspar, 2026-12-06). `refused` is the one the owner must act on, and the
+// only one shown as the plugin's error, in red.
+const STATUS = {
+  off: 'Sending is switched off.',
+  connecting: 'Connecting to Wattknot',
+  unreachable: 'Can\'t reach Wattknot. Still trying.',
+  refused: 'Not connected. Enter a new code from your Wattknot setup.',
+  connected: 'Connected to Wattknot',
+  waitingVictron: 'Connected. Waiting for Victron data.',
+  noVictron: 'Connected. No Victron system found.',
+  none: 'No Victron system found.'
+}
+
+// The handshake refusals that are the owner's to put right, with a new code:
+// the hub does not know the token (401) or the relay does not know the boat
+// (404). Any other status (503 while a cloud boat restarts, say) passes by
+// itself and reads as unreachable.
+const NEEDS_CODE = [401, 404]
+
+// How often the N2K counters are written to the debug log, in heartbeats:
+// once a minute. They were on the status line, changing every second.
+const COUNTERS_EVERY = 60
 
 // Shown in Signal K's plugin configuration page, for the boat owner (README
 // "Settings"): the code from their Wattknot setup, then one switch per feed.
@@ -254,11 +282,12 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
   // the timer remain the primary mechanism; this makes a straggler harmless.
   let current = null
 
-  // A refused handshake (§6.1 "Refusals") is a setting the owner must fix — a
-  // wrong token or boat ID — so it is shown as the plugin's error, in red,
-  // like a settings error at start. Every other connection state is status.
-  function report (run, text) {
-    if (run.refused) app.setPluginError(text)
+  // Say where the run stands (statusFor). Called on every change of either
+  // link and once a second besides; the text is the same until a state
+  // changes, so the page holds still.
+  function report (run) {
+    const { text, error } = statusFor(run)
+    if (error) app.setPluginError(text)
     else app.setPluginStatus(text)
   }
 
@@ -269,20 +298,17 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     // without one (a test, a host without one) there is no feed.
     const sendN2k = settings.sendN2k !== false
     const sendVictron = settings.sendVictron !== false && Boolean(dbus)
-    // text: the N2K link's state, 'off' while it is switched off.
+    // n2k, victronState: each link's state, as statusFor reads them.
+    // ticks: heartbeats since the counters were last logged.
     // victronFailure: the current streak of identical Victron failures, or
     // null while the feed is healthy (see VICTRON_RETRY_MS).
-    // base: the drop counters when the link first came up, or null before it.
-    // Frames dropped while a plugin is still dialling after a start are the
-    // restart's price, not the link's health, so the status counts from here;
-    // the heartbeat's own counters stay since-start, as §5 defines them.
     // refusals: the hub's refused writes, logged on change (see write()).
     const run = {
       sendN2k,
       sendVictron,
-      text: sendN2k ? '' : 'off',
-      refused: false,
-      victronText: 'off',
+      n2k: sendN2k ? 'connecting' : 'off',
+      victronState: 'off',
+      ticks: 0,
       victron: null,
       victronFailure: null,
       refusals: createStreak({
@@ -290,7 +316,6 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
         repeat: (text, count) => app.debug(`${text} (refusal ${count})`),
         ended: (reason, count) => app.debug(`refused write: "${reason}" ${count} time(s) in a row`)
       }),
-      base: null,
       stream: null,
       timer: null,
       pairTimer: null
@@ -299,7 +324,7 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     // With both feeds off nothing is dialled, so nothing is asked for or
     // checked: the owner sees that both are off.
     if (!sendN2k && !sendVictron) {
-      report(run, statusLine(run, null))
+      report(run)
       return
     }
 
@@ -371,22 +396,23 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     run.timer = timers.setInterval(() => tick(run), HEARTBEAT_MS)
     // With N2K on, its connection reports from the first dial; otherwise the
     // owner sees which feeds are off from the start, not a second later.
-    if (!run.sendN2k) report(run, statusLine(run, null))
+    if (!run.sendN2k) report(run)
   }
 
   // Once a second: the N2K heartbeat (§4) when that feed is on, and the status
   // line either way, which is how a Victron state change reaches the owner.
   function tick (run) {
     if (run !== current) return
-    let counters = null
     if (run.stream !== null) {
-      // Read before heartbeat(): this is exactly what the line about to be
-      // written tells the hub (rx resets as it is written, §5.2), so the
-      // owner's status and the hub's view of this producer agree.
-      counters = run.stream.counters()
+      // Read before heartbeat(): rx resets as the line is written (§5.2).
+      const { rx, txd, txl } = run.stream.counters()
       run.stream.heartbeat()
+      if (++run.ticks === COUNTERS_EVERY) {
+        run.ticks = 0
+        app.debug(`N2K: ${rx} frames/s, dropped ${txd} slow link, ${txl} no link`)
+      }
     }
-    report(run, statusLine(run, counters))
+    report(run)
   }
 
   function stop () {
@@ -410,19 +436,20 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
   // (connection.js delivers every line of it) and an emit already in flight
   // reach the old instance's handlers, and those must be inert.
   function startN2k (run, settings, token) {
-    run.text = ''
-    run.refused = false
-    run.base = null
+    run.n2k = 'connecting'
     const connection = createConnection({
       address: addressFor(settings),
       token,
       WebSocket,
       timers,
-      onStatus: (text, { refused, connected }) => {
-        run.text = text
-        run.refused = refused
-        if (connected && run.base === null) run.base = run.stream.counters()
-        report(run, `N2K: ${text}`)
+      onStatus: (text, { connected, httpStatus }) => {
+        app.debug(`N2K: ${text}`)
+        let state = 'unreachable'
+        if (connected) state = 'connected'
+        else if (text === 'connecting') state = 'connecting'
+        else if (NEEDS_CODE.includes(httpStatus)) state = 'refused'
+        run.n2k = settle(run.n2k, state)
+        report(run)
       },
       onCommand: (line) => {
         if (run === current && run.connection === connection) obey(line, run, settings, token)
@@ -484,7 +511,7 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
   function startVictron (run, options, token) {
     const victron = { venus: null, feed: null, renderer: null, retry: null }
     run.victron = victron
-    run.victronText = 'starting'
+    run.victronState = settle(run.victronState, 'connecting')
     const address = addressFor(options, MQTT_PATH)
     // venus.js guarantees its callbacks: the portal id before any item, and
     // nothing at all after stop(). So the callbacks below need no run guard;
@@ -496,7 +523,7 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
     function fail (reason, noGx = false) {
       if (run !== current || victron.retry !== null) return
       const retryMs = noGx ? NO_GX_RETRY_MS : VICTRON_RETRY_MS
-      run.victronText = noGx ? reason : `${reason}; retrying in ${retryMs / 1000} s`
+      run.victronState = noGx ? 'none' : 'unreachable'
       if (run.victronFailure !== null && run.victronFailure.reason === reason) {
         run.victronFailure.count++
         app.debug(`Victron feed: ${reason} (attempt ${run.victronFailure.count})`)
@@ -563,7 +590,11 @@ function createPlugin (app, { WebSocket, timers, clock, getPGNs, dbus, connectMq
           logger: { warn: app.error, debug: app.debug },
           clock: wallClock,
           createMatcher,
-          onStatus: (text) => { run.victronText = text },
+          onStatus: (text) => {
+            app.debug(`Victron feed: ${text}`)
+            const state = text === 'connected' || text === 'connecting' ? text : 'unreachable'
+            run.victronState = settle(run.victronState, state)
+          },
           // Missing reads as off (see schema): a write needs a yes.
           onWrite: options.allowSwitches === true ? write : null
         })
@@ -657,27 +688,27 @@ function setByHand ({ boatId, token, localAddress }) {
   return [boatId, token, localAddress].some((value) => typeof value === 'string' && value.trim() !== '')
 }
 
-// What the owner reads on Signal K's plugin page: each link's state, named
-// and nothing else (the address is in the settings, a scroll away; a link
-// switched off reads `off`), then, while the N2K feed runs, the last second's
-// CAN frames and the writes dropped, by cause (§5 rx, txd, txl), counted from
-// the moment the link first came up — before that there is no link to drop
-// from, and the number would only say how long the dial took. `counters` is
-// null when the N2K feed is off. One line with separators: Signal K's plugin
-// page collapses line breaks (seen 2026-10-27).
-//
-// While the hub refuses the handshake there are no counters either: the line
-// is the plugin's error (report()), and Signal K files every error text that
-// differs from the last as a "Last error" shown in red beneath the current
-// one — counters that tick every second made two red lines that both
-// changed every second (seen 2026-11-06). A refused link has nothing to
-// count against, so the error holds still until something changes.
-function statusLine ({ text, victronText, base, refused }, counters) {
-  const links = `N2K: ${text} · Victron: ${victronText}`
-  if (counters === null || refused) return links
-  const { rx, txd, txl } = counters
-  const dropped = base === null ? '' : ` · dropped ${txd - base.txd} slow link, ${txl - base.txl} no link`
-  return `${links} · ${rx} frames/s${dropped}`
+// A link that failed and is dialling again is still failed as far as the
+// owner is concerned: it says so until it connects, where it used to flip
+// between "connecting" and the failure every few seconds.
+function settle (previous, next) {
+  const failed = previous === 'unreachable' || previous === 'refused' || previous === 'none'
+  return next === 'connecting' && failed ? previous : next
+}
+
+// What the owner reads on Signal K's plugin page (STATUS), from the two
+// links' states: `off`, `connecting`, `connected`, `unreachable`, and for
+// N2K `refused`, for Victron `none` (no Victron system on this device). The
+// N2K link speaks for the connection when it is on, since both links dial
+// the same host with the same token; the Victron feed then only adds what is
+// still missing. A link switched off is left out.
+function statusFor ({ n2k, victronState }) {
+  if (n2k === 'off' && victronState === 'off') return { text: STATUS.off, error: false }
+  if (n2k === 'refused') return { text: STATUS.refused, error: true }
+  const lead = n2k === 'off' ? victronState : n2k
+  if (lead !== 'connected') return { text: STATUS[lead], error: false }
+  if (n2k === 'off' || victronState === 'off' || victronState === 'connected') return { text: STATUS.connected, error: false }
+  return { text: victronState === 'none' ? STATUS.noVictron : STATUS.waitingVictron, error: false }
 }
 
 // The production wiring. `performance` is the stream's clock because `up`

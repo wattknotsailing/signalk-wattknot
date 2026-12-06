@@ -21,11 +21,35 @@ const pkg = require('./package.json')
 const TOKEN = 'producer-token-123'
 const RAW = 'canboatjs:rawoutput'
 
-// The status-line form chosen in index.js, restated so a change shows up here
-// as a decision.
-// Before the link first comes up there is no dropped part (txd/txl null).
-const status = (text, rx, txd = null, txl = null, victron = 'off') =>
-  `${text} · Victron: ${victron} · ${rx} frames/s` + (txd === null ? '' : ` · dropped ${txd} slow link, ${txl} no link`)
+// The sentences the owner reads, chosen in index.js (STATUS) and restated so
+// a change shows up here as a decision.
+const SAYS = {
+  off: 'Sending is switched off.',
+  connecting: 'Connecting to Wattknot',
+  unreachable: 'Can\'t reach Wattknot. Still trying.',
+  refused: 'Not connected. Enter a new code from your Wattknot setup.',
+  connected: 'Connected to Wattknot',
+  waitingVictron: 'Connected. Waiting for Victron data.',
+  noVictron: 'Connected. No Victron system found.',
+  none: 'No Victron system found.'
+}
+
+// The link's own states are in the debug log, not on the page: how many times
+// the N2K link has come up, and how many times it has dialled.
+const debugs = (app, text) => app.logged.filter(([level, line]) => level === 'debug' && line === text).length
+const ups = (app) => debugs(app, 'N2K: connected')
+const dials = (app) => debugs(app, 'N2K: connecting')
+// Fire the held timeouts of one length: 5000 is the connection's redial.
+const fire = (timers, ms) => {
+  for (const [id, timer] of [...timers.timeouts]) {
+    if (timer.ms === ms) {
+      timers.timeouts.delete(id)
+      timer.fn()
+    }
+  }
+}
+// The log without the link's states, for tests that pin what else is logged.
+const loggedBesides = (app) => app.logged.filter(([, line]) => !/^(N2K|Victron feed): connect/.test(line))
 
 const dirs = []
 
@@ -172,7 +196,7 @@ async function connected () {
   const hub = await startHub()
   const env = setup()
   env.instance.start({ token: TOKEN, localAddress: hub.localAddress })
-  await until(() => env.app.statuses.includes('N2K: connected'))
+  await until(() => ups(env.app) > 0)
   return { hub, ...env }
 }
 
@@ -422,51 +446,49 @@ describe('end to end on loopback', () => {
 })
 
 describe('status line', () => {
-  test('the connection\'s text is shown as it changes', async () => {
-    const { hub, app } = await connected()
-    expect(app.statuses).toEqual(['N2K: connecting', 'N2K: connected'])
+  test('one short sentence per state, and it changes only when the state does', async () => {
+    const { hub, app, timers } = await connected()
+    expect(app.statuses).toEqual([SAYS.connecting, SAYS.connected])
+    // Frames and heartbeats change nothing the owner reads: no counters.
+    app.emit(RAW, BATTERY)
+    timers.tick()
+    timers.tick()
+    expect(new Set(app.statuses)).toEqual(new Set([SAYS.connecting, SAYS.connected]))
     expect(app.errors).toEqual([])
+    expect(hub.accepted).toHaveLength(1)
   })
 
-  test('the counters are appended at each heartbeat, in the pinned form', async () => {
+  test('a link that drops says it cannot reach Wattknot, and still says so while it dials again', async () => {
     const { hub, app, timers } = await connected()
-    app.emit(RAW, BATTERY)
-    app.emit(RAW, BATTERY)
-    timers.tick()
-    expect(app.statuses.at(-1)).toBe(status('N2K: connected', 2, 0, 0))
-    expect(app.statuses.at(-1))
-      .toBe('N2K: connected · Victron: off · 2 frames/s · dropped 0 slow link, 0 no link')
-  })
-
-  test('the counters are what the heartbeat line tells the hub: rx per second, drops since start', async () => {
-    const hub = await startHub()
-    const { app, timers, instance } = setup()
-    instance.start({ token: TOKEN, localAddress: hub.localAddress })
-    // Still connecting: every write is dropped as link-down (txl).
-    const connecting = 'N2K: connecting'
-    app.emit(RAW, BATTERY)
-    app.emit(RAW, BATTERY)
-    app.emit(RAW, BATTERY)
-    timers.tick()
-    expect(app.statuses.at(-1)).toBe(status(connecting, 3))
-    // The first line itself was dropped too, and rx restarted from 0.
-    timers.tick()
-    expect(app.statuses.at(-1)).toBe(status(connecting, 0))
-  })
-
-  test('the latest connection text carries the counters after a change', async () => {
-    const { hub, app, timers } = await connected()
+    hub.server.removeAllListeners('upgrade')
+    const held = []
+    hub.server.on('upgrade', (request, socket) => held.push(socket))
     hub.accepted[0].ws.close()
-    await until(() => app.statuses.some((s) => s.startsWith('N2K: connection closed')))
+    await until(() => app.statuses.at(-1) === SAYS.unreachable)
+    // The reason is the log's, not the page's.
+    expect(app.logged).toContainEqual(['debug', 'N2K: connection closed (code 1005); redialling in 5 s'])
+    // The redial: "connecting" in the log, the same sentence on the page.
+    fire(timers, 5000)
+    await until(() => dials(app) === 2)
     timers.tick()
-    expect(app.statuses.at(-1)).toBe(status('N2K: connection closed (code 1005); redialling in 5 s', 0, 0, 0))
-    // A frame now has no link to go on, nor had the heartbeat line the tick
-    // above wrote: both counted when their batch window closes, because the
-    // link HAD come up.
+    expect(app.statuses.at(-1)).toBe(SAYS.unreachable)
+    expect(app.statuses.filter((s) => s === SAYS.connecting)).toHaveLength(1)
+    await until(() => held.length === 1)
+    for (const socket of held) socket.destroy()
+  })
+
+  test('the counters go to the debug log once a minute, not to the page', async () => {
+    const { hub, app, timers } = await connected()
+    const counters = () => app.logged.filter(([, line]) => / frames\/s, dropped /.test(line))
+    for (let i = 0; i < 59; i++) timers.tick()
+    expect(counters()).toEqual([])
     app.emit(RAW, BATTERY)
-    await settle()
+    app.emit(RAW, BATTERY)
     timers.tick()
-    expect(app.statuses.at(-1)).toBe(status('N2K: connection closed (code 1005); redialling in 5 s', 1, 0, 2))
+    expect(counters()).toEqual([['debug', 'N2K: 2 frames/s, dropped 0 slow link, 0 no link']])
+    for (let i = 0; i < 60; i++) timers.tick()
+    expect(counters()).toHaveLength(2)
+    expect(hub.accepted).toHaveLength(1)
   })
 })
 
@@ -498,19 +520,19 @@ describe('commands from the hub (§7)', () => {
     expect(timers.intervals.size).toBe(1)
   })
 
-  test('after a reboot the status is the new link\'s: no dropped counts until it first comes up', async () => {
+  test('after a reboot the status is the new link\'s: connecting until it comes up', async () => {
     const { hub, app, timers } = await connected()
     timers.tick()
-    expect(app.statuses.at(-1)).toBe(status('N2K: connected', 0, 0, 0))
+    expect(app.statuses.at(-1)).toBe(SAYS.connected)
     // The hub stops answering upgrades, so the new link stays dialling; the
     // held sockets are destroyed at the end, or the server could not close.
     const held = []
     hub.server.removeAllListeners('upgrade')
     hub.server.on('upgrade', (request, socket) => held.push(socket))
     hub.accepted[0].ws.send('reboot\n')
-    await until(() => app.statuses.filter((s) => s === 'N2K: connecting').length === 2)
+    await until(() => dials(app) === 2)
     timers.tick()
-    expect(app.statuses.at(-1)).toBe(status('N2K: connecting', 0))
+    expect(app.statuses.at(-1)).toBe(SAYS.connecting)
     await until(() => held.length === 1)
     for (const socket of held) socket.destroy()
   })
@@ -519,7 +541,7 @@ describe('commands from the hub (§7)', () => {
     const { hub, app, timers, clock } = await connected()
     clock.t = 7000
     hub.accepted[0].ws.send('reboot\n')
-    await until(() => app.statuses.filter((s) => s === 'N2K: connected').length === 2)
+    await until(() => ups(app) === 2)
     clock.t = 9000
     timers.tick()
     await until(() => hub.accepted[1].messages.length === 1)
@@ -540,7 +562,7 @@ describe('commands from the hub (§7)', () => {
     const { hub, app, clock } = await connected()
     const oldTap = app.attached[0].fn
     hub.accepted[0].ws.send('reboot\n')
-    await until(() => app.statuses.filter((s) => s === 'N2K: connected').length === 2)
+    await until(() => ups(app) === 2)
     const reads = clock.reads
     oldTap(BATTERY)
     await settle()
@@ -566,16 +588,15 @@ describe('the tap runs inside canboatjs\'s emit', () => {
   test('a frame that throws never throws into the emit: logged once at error, and the frames after it still go', async () => {
     const { hub, app, timers } = await connected()
     for (let i = 0; i < 3; i++) expect(() => app.emit(RAW, throwing('bad event'))).not.toThrow()
-    expect(app.logged).toEqual([['error', 'N2K tap: a CAN frame threw: bad event']])
+    expect(loggedBesides(app)).toEqual([['error', 'N2K tap: a CAN frame threw: bad event']])
 
     // Frames pass again: the streak ends with its count, and the frame counts and goes.
     app.emit(RAW, BATTERY)
-    expect(app.logged).toEqual([
+    expect(loggedBesides(app)).toEqual([
       ['error', 'N2K tap: a CAN frame threw: bad event'],
       ['debug', 'N2K tap: "bad event" 3 time(s) in a row']
     ])
     timers.tick()
-    expect(app.statuses.at(-1)).toBe(status('N2K: connected', 1, 0, 0))
     // The frame and the heartbeat line after it, one batch: the line says rx=1.
     await until(() => received(hub.accepted[0]).toString('latin1').includes('\n'))
     expect(received(hub.accepted[0]).toString('latin1')).toMatch(/\$WKT,v=4,kind=2,up=0,rx=1,/)
@@ -586,7 +607,7 @@ describe('the tap runs inside canboatjs\'s emit', () => {
     app.emit(RAW, throwing('one'))
     app.emit(RAW, throwing('one'))
     app.emit(RAW, throwing('two'))
-    expect(app.logged).toEqual([
+    expect(loggedBesides(app)).toEqual([
       ['error', 'N2K tap: a CAN frame threw: one'],
       ['debug', 'N2K tap: "one" 2 time(s) in a row'],
       ['error', 'N2K tap: a CAN frame threw: two']
@@ -636,7 +657,7 @@ describe('lifecycle', () => {
     expect(app.detached).toEqual([{ event: RAW, fn: app.attached[0].fn }])
     expect(app.listeners(RAW)).toBe(1)
     expect(timers.intervals.size).toBe(1)
-    await until(() => app.statuses.at(-1) === 'N2K: connected')
+    await until(() => ups(app) > 0)
     await settle()
     // The first start's socket was stopped before it opened; only the second is live.
     expect(hub.accepted.filter((r) => !r.closed)).toHaveLength(1)
@@ -655,29 +676,37 @@ describe('lifecycle', () => {
   })
 })
 
-describe('refusals are the plugin error, not status (§6.1 "Refusals")', () => {
-  test('a refused handshake is reported as the plugin error, stays red through the heartbeat, and holds still', async () => {
-    const hub = await startHub({ refuse: 401 })
+describe('refusals (§6.1 "Refusals")', () => {
+  test.each([401, 404])('HTTP %i is the owner\'s to fix: the plugin error asks for a new code, in red, and holds still', async (refuse) => {
+    const hub = await startHub({ refuse })
     const { app, timers, instance } = setup()
     instance.start({ token: TOKEN, localAddress: hub.localAddress })
     await until(() => app.errors.length === 1)
+    expect(app.statuses).toEqual([SAYS.connecting])
+    expect(app.errors).toEqual([SAYS.refused])
 
-    const refusedText = 'N2K: refused: HTTP 401 (token refused: enter a new code from your Wattknot setup); redialling in 5 s'
-    expect(app.statuses).toEqual(['N2K: connecting'])
-    expect(app.errors).toEqual([refusedText])
-
-    // The heartbeat keeps the owner's view red while refused, and nothing is
-    // written as plain status. The line carries no counters: Signal K keeps
-    // every error text that differs from the last as a "Last error" beneath
-    // the current one, so a count that ticked every second put two changing
-    // red lines on the page. Frames arriving meanwhile change nothing.
+    // The heartbeat and the redial keep the owner's view red and the text the
+    // same: Signal K keeps every error text that differs from the last as a
+    // "Last error" beneath the current one, so a text that changed put two
+    // changing red lines on the page. Frames arriving meanwhile change nothing.
     timers.tick()
-    expect(app.errors.at(-1)).toBe(`${refusedText} · Victron: off`)
     app.emit(RAW, BATTERY)
+    fire(timers, 5000)
+    await until(() => app.errors.length === 4)
     timers.tick()
-    expect(app.errors.at(-1)).toBe(`${refusedText} · Victron: off`)
-    expect(app.errors).toHaveLength(3)
+    expect(new Set(app.errors)).toEqual(new Set([SAYS.refused]))
     expect(app.statuses).toHaveLength(1)
+  })
+
+  test('any other refusal passes by itself: status, not the plugin error', async () => {
+    const hub = await startHub({ refuse: 503 })
+    const { app, timers, instance } = setup()
+    instance.start({ token: TOKEN, localAddress: hub.localAddress })
+    await until(() => app.statuses.at(-1) === SAYS.unreachable)
+    timers.tick()
+    expect(app.statuses.at(-1)).toBe(SAYS.unreachable)
+    expect(app.errors).toEqual([])
+    expect(app.logged.some(([level, line]) => level === 'debug' && line.startsWith('N2K: refused: HTTP 503'))).toBe(true)
   })
 
   test('a good connection after a refusal is status again', async () => {
@@ -690,9 +719,9 @@ describe('refusals are the plugin error, not status (§6.1 "Refusals")', () => {
     const hub = await startHub()
     instance.stop()
     instance.start({ token: TOKEN, localAddress: hub.localAddress })
-    await until(() => app.statuses.includes('N2K: connected'))
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toBe(status('N2K: connected', 0, 0, 0))
+    expect(app.statuses.at(-1)).toBe(SAYS.connected)
     expect(app.errors).toHaveLength(1)
   })
 })
@@ -758,7 +787,7 @@ describe('pairing: the code from Wattknot instead of a boat ID and token', () =>
     // Nothing runs until the relay has answered.
     expect(app.attached).toEqual([])
     expect(timers.intervalsSet).toBe(0)
-    await until(() => app.statuses.includes('N2K: connected'))
+    await until(() => ups(app) > 0)
     expect(relay.calls).toEqual([{ url: 'https://my.wattknot.app/api/pair', body: { code: CODE } }])
     expect(hub.accepted[0].headers.authorization).toBe(`Bearer ${PAIRED.token}`)
     expect(savedIn(app)).toEqual({ code: CODE, ...PAIRED })
@@ -852,7 +881,7 @@ describe('pairing: the code from Wattknot instead of a boat ID and token', () =>
     const relay = fakeRelay(new Error('getaddrinfo ENOTFOUND'), json(503, {}), json(200, PAIRED))
     const { app, timers, instance } = setup({ fetch: relay.fetch })
     instance.start({ code: CODE, localAddress: hub.localAddress })
-    const waiting = 'Couldn\'t reach Wattknot. Trying again in 30 s.'
+    const waiting = SAYS.unreachable
     await until(() => app.statuses.at(-1) === waiting)
     expect(app.errors).toEqual([])
     expect(retries(timers)).toHaveLength(1)
@@ -861,7 +890,7 @@ describe('pairing: the code from Wattknot instead of a boat ID and token', () =>
     fireRetry(timers)
     await until(() => relay.calls.length === 2 && app.statuses.filter((text) => text === waiting).length === 2)
     fireRetry(timers)
-    await until(() => app.statuses.includes('N2K: connected'))
+    await until(() => ups(app) > 0)
     expect(relay.calls.map((call) => call.body)).toEqual([{ code: CODE }, { code: CODE }, { code: CODE }])
     expect(hub.accepted[0].headers.authorization).toBe(`Bearer ${PAIRED.token}`)
     expect(app.statuses.slice(0, 5)).toEqual([
@@ -874,7 +903,7 @@ describe('pairing: the code from Wattknot instead of a boat ID and token', () =>
     const { app, timers, instance } = setup({ fetch: relay.fetch })
     instance.start({ code: CODE })
     await until(() => app.statuses.length === 2)
-    expect(app.statuses.at(-1)).toBe('Too many tries. Trying again in 30 s.')
+    expect(app.statuses.at(-1)).toBe('Too many tries. Waiting to try again.')
     expect(app.errors).toEqual([])
     expect(retries(timers)).toHaveLength(1)
   })
@@ -937,7 +966,7 @@ describe('pairing: the code from Wattknot instead of a boat ID and token', () =>
     const { app, instance } = setup()
     app.getDataDirPath = () => { throw new Error('not asked for') }
     instance.start({ code: CODE, sendN2k: false, sendVictron: false })
-    expect(app.statuses).toEqual(['N2K: off · Victron: off'])
+    expect(app.statuses).toEqual([SAYS.off])
     expect(app.errors).toEqual([])
   })
 })
@@ -1038,8 +1067,9 @@ describe('the Victron feed', () => {
     const hub = await startHub()
     const { app, timers, instance } = setup()
     instance.start({ token: TOKEN, localAddress: hub.localAddress })
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toMatch(/ · Victron: off · /)
+    expect(app.statuses.at(-1)).toBe(SAYS.connected)
     expect(connects).toEqual([])
   })
 
@@ -1084,8 +1114,9 @@ describe('the Victron feed', () => {
     expect(hubMessages.at(-1).payload).toBe('{"value":1792785000}')
     expect(hubMessages.slice(1).every((m) => m.retain === false)).toBe(true)
 
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toMatch(/ · Victron: connected · /)
+    expect(app.statuses.at(-1)).toBe(SAYS.connected)
   })
 
   test('the feed dials only once the initial read is complete, so its full publish is whole', async () => {
@@ -1105,8 +1136,9 @@ describe('the Victron feed', () => {
     await settle()
     expect(connects).toEqual([])
     expect(hubMessages).toEqual([])
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toMatch(/ · Victron: starting · /)
+    expect(app.statuses.at(-1)).toBe(SAYS.waitingVictron)
 
     release()
     await until(() => connects.length === 1)
@@ -1153,8 +1185,9 @@ describe('the Victron feed', () => {
     const dbusFake = fakeDbus({ 'com.victronenergy.system GetValue': (msg, cb) => process.nextTick(cb, new Error('no such service')) })
     const { app, timers } = await startWithVictron({ dbusFake })
     await until(() => app.logged.some(([level]) => level === 'error'))
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toMatch(/ · Victron: no such service; retrying in 30 s · /)
+    expect(app.statuses.at(-1)).toBe(SAYS.waitingVictron)
     expect(app.logged).toContainEqual(['error', 'Victron feed: no such service'])
     expect([...timers.timeouts.values()].map((t) => t.ms)).toContain(30000)
     expect(dbusFake.connection.ended).toBe(1)
@@ -1175,7 +1208,7 @@ describe('the Victron feed', () => {
     const { app, timers } = await startWithVictron({ dbusFake })
     const retry = () => { for (const [id, t] of [...timers.timeouts.entries()]) if (t.ms === 30000) { timers.timeouts.delete(id); t.fn() } }
     const errors = () => app.logged.filter(([level, text]) => level === 'error' && text.startsWith('Victron feed:'))
-    const debugs = () => app.logged.filter(([level, text]) => level === 'debug' && text.startsWith('Victron feed:'))
+    const debugs = () => loggedBesides(app).filter(([level, text]) => level === 'debug' && text.startsWith('Victron feed:'))
 
     await until(() => errors().length === 1)
     retry()
@@ -1187,8 +1220,9 @@ describe('the Victron feed', () => {
       ['debug', 'Victron feed: no such service (attempt 2)'],
       ['debug', 'Victron feed: no such service (attempt 3)']
     ])
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toMatch(/ · Victron: no such service; retrying in 30 s · /)
+    expect(app.statuses.at(-1)).toBe(SAYS.waitingVictron)
 
     // The host grows a Venus D-Bus: the streak ends with its count.
     state.failing = false
@@ -1211,8 +1245,9 @@ describe('the Victron feed', () => {
     await settle()
     expect(app.logged.filter(([level, text]) => level === 'error' && text.startsWith('Victron feed:'))).toHaveLength(1)
     expect([...timers.timeouts.values()].filter((t) => t.ms === 30000)).toHaveLength(1)
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toMatch(/ · Victron: D-Bus bus gone; retrying in 30 s · /)
+    expect(app.statuses.at(-1)).toBe(SAYS.waitingVictron)
   })
 
   test('stop() ends the feed\'s client and the bus, and clears a pending retry', async () => {
@@ -1238,8 +1273,9 @@ describe('the Victron feed', () => {
     const victronLines = () => app.logged.filter(([, text]) => text.startsWith('Victron feed:'))
     await until(() => victronLines().length === 1)
     expect(victronLines()).toEqual([['debug', 'Victron feed: no GX on this bus; looking again every 5 min']])
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toMatch(/ · Victron: no GX on this bus · /)
+    expect(app.statuses.at(-1)).toBe(SAYS.noVictron)
     expect([...timers.timeouts.values()].map((t) => t.ms)).toContain(300000)
     expect([...timers.timeouts.values()].map((t) => t.ms)).not.toContain(30000)
     expect(connects).toEqual([])
@@ -1252,21 +1288,36 @@ describe('the Victron feed', () => {
     expect(app.logged.filter(([level]) => level === 'error')).toEqual([])
   })
 
+  test('the broker dropping the feed: connected, but waiting for Victron data, and the reason is the log\'s', async () => {
+    const { app, timers } = await startWithVictron()
+    await until(() => Object.keys(aedes.clients).length === 2 && ups(app) > 0)
+    await until(() => {
+      timers.tick()
+      return app.statuses.at(-1) === SAYS.connected
+    })
+    Object.values(aedes.clients).find((client) => client.id !== hubClient.options.clientId).close()
+    await until(() => app.logged.some(([, text]) => text === 'Victron feed: offline'))
+    timers.tick()
+    expect(app.statuses.at(-1)).toBe(SAYS.waitingVictron)
+    expect(app.errors).toEqual([])
+  })
+
   test('a reboot restarts the N2K feed only: the Victron feed keeps its D-Bus and its MQTT session', async () => {
     const { hub, app, timers, dbusFake } = await startWithVictron()
-    await until(() => Object.keys(aedes.clients).length === 2 && app.statuses.includes('N2K: connected'))
+    await until(() => Object.keys(aedes.clients).length === 2 && ups(app) > 0)
     // The broker's sessions: the hub's and the feed's, by client id.
     const sessions = Object.keys(aedes.clients).sort()
 
     hub.accepted[0].ws.send('reboot\n')
-    await until(() => hub.accepted.length === 2 && app.statuses.filter((s) => s === 'N2K: connected').length === 2)
+    await until(() => hub.accepted.length === 2 && ups(app) === 2)
     await settle()
     expect(dbusFake.made()).toBe(1)
     expect(dbusFake.connection.ended).toBe(0)
     expect(connects).toHaveLength(1)
     expect(Object.keys(aedes.clients).sort()).toEqual(sessions)
+    await until(() => ups(app) > 0)
     timers.tick()
-    expect(app.statuses.at(-1)).toMatch(/^N2K: connected · Victron: connected · /)
+    expect(app.statuses.at(-1)).toBe(SAYS.connected)
   })
 
   test('a failure arriving after stop() changes nothing', async () => {
@@ -1404,22 +1455,21 @@ describe('the Victron feed', () => {
   })
 
   describe('switching a feed off (README "Settings")', () => {
-    const N2K_OFF = 'N2K: off · Victron: '
 
     test('settings saved before the switches existed run both feeds, as they did', async () => {
       const { hub, app } = await startWithVictron()
       await until(() => hub.accepted.length === 1 && connects.length === 1)
-      await until(() => app.statuses.includes('N2K: connected'))
+      await until(() => ups(app) > 0)
     })
 
     test('N2K off: no stream socket, no tap, no heartbeat; the feed runs and the status shows both feeds each second', async () => {
       const { hub, app, timers, dbusFake } = await startWithVictron({ settings: { sendN2k: false } })
-      expect(app.statuses).toEqual([`${N2K_OFF}starting`])
+      expect(app.statuses).toEqual([SAYS.connecting])
       expect(app.attached).toEqual([])
       await until(() => connects.length === 1)
       await until(() => {
         timers.tick()
-        return app.statuses.at(-1) === `${N2K_OFF}connected`
+        return app.statuses.at(-1) === SAYS.connected
       })
       await settle()
       expect(hub.accepted).toEqual([])
@@ -1433,15 +1483,27 @@ describe('the Victron feed', () => {
       const { app, timers } = await startWithVictron({ dbusFake, settings: { sendN2k: false } })
       await until(() => app.logged.some(([level]) => level === 'error'))
       timers.tick()
-      expect(app.statuses.at(-1)).toBe(`${N2K_OFF}no such service; retrying in 30 s`)
+      expect(app.statuses.at(-1)).toBe(SAYS.unreachable)
+    })
+
+    test('N2K off, and no Victron system on this device: says so, calmly', async () => {
+      const dbusFake = fakeDbus({
+        'com.victronenergy.system GetValue': (msg, cb) => process.nextTick(cb, new Error('org.freedesktop.DBus.Error.ServiceUnknown')),
+        [`${DBUS} ListNames`]: reply([DBUS, 'org.bluez'])
+      })
+      const { app, timers } = await startWithVictron({ dbusFake, settings: { sendN2k: false } })
+      await until(() => app.logged.some(([, text]) => text.startsWith('Victron feed: no GX')))
+      timers.tick()
+      expect(app.statuses.at(-1)).toBe(SAYS.none)
+      expect(app.errors).toEqual([])
     })
 
     test('Victron off: D-Bus is never opened and the MQTT door never dialled; the stream runs as before', async () => {
       const { hub, app, timers, dbusFake } = await startWithVictron({ settings: { sendVictron: false } })
-      await until(() => app.statuses.includes('N2K: connected'))
+      await until(() => ups(app) > 0)
       app.emit(RAW, BATTERY)
       timers.tick()
-      expect(app.statuses.at(-1)).toBe(status('N2K: connected', 1, 0, 0))
+      expect(app.statuses.at(-1)).toBe(SAYS.connected)
       await settle()
       expect(dbusFake.made()).toBe(0)
       expect(connects).toEqual([])
@@ -1453,7 +1515,7 @@ describe('the Victron feed', () => {
       instance.start({ sendN2k: false, sendVictron: false })
       await settle()
       expect(app.errors).toEqual([])
-      expect(app.statuses).toEqual(['N2K: off · Victron: off'])
+      expect(app.statuses).toEqual([SAYS.off])
       expect(app.attached).toEqual([])
       expect(timers.intervalsSet).toBe(0)
       expect(dbusFake.made()).toBe(0)

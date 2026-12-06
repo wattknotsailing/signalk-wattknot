@@ -33,8 +33,8 @@ its timeout on every attempt. The first beta boat was exactly that
 2. Open **Server → Plugin Config → Wattknot Plugin**. Type the code Wattknot
    is showing into **Wattknot code**, and submit. The plugin starts on its
    own.
-3. The plugin's status line should read `N2K: connected · Victron:
-   connected` within a few seconds, and Wattknot moves on by itself.
+3. The plugin's status line should read *Connected to Wattknot* within a
+   few seconds, and Wattknot moves on by itself.
 
 A code works once and for two hours; Wattknot replaces it when it runs
 out, so use the one on the screen. If the plugin says *That code didn't
@@ -163,9 +163,32 @@ Victron system to read. A switch missing from saved settings reads as on, so
 an upgrade from 0.1.5 or earlier runs both feeds as it did. Either feed on
 needs the address and token good, since both dial the same host with the
 same token; with both off nothing is dialled, nothing is checked, and the
-status line says `N2K: off · Victron: off`. With N2K off the status line
-has no frame counters, and the hub's Connectivity panel shows the N2K
-producer as down, which is true: there is none.
+status line says *Sending is switched off.* With N2K off the hub's
+Connectivity panel shows the N2K producer as down, which is true: there is
+none.
+
+**The status line** is one short sentence from a fixed set, and it changes
+only when what is true changes (Caspar, 2026-12-06: the old line named each
+link with its reason, a countdown and counters that ticked every second, so
+it wrapped differently from moment to moment and moved the page):
+
+| Shown | When |
+|---|---|
+| Enter the code shown in your Wattknot setup. (red) | no code and no saved connection |
+| That code didn't work. Enter the code Wattknot is showing now. (red) | the code was wrong, used or out of time |
+| Not connected. Enter a new code from your Wattknot setup. (red) | the hub refuses the saved connection (HTTP 401 or 404) |
+| Connecting to Wattknot | swapping the code, or the first dial |
+| Can't reach Wattknot. Still trying. | no answer, a dropped link, or any other refusal; it holds through every retry |
+| Too many tries. Waiting to try again. | the relay is limiting this address's codes |
+| Connected to Wattknot | every feed switched on is up |
+| Connected. Waiting for Victron data. | N2K up, the Victron feed not yet |
+| Connected. No Victron system found. | N2K up, no Victron service on this device |
+| No Victron system found. | the same, with N2K switched off |
+| Sending is switched off. | both feeds off |
+
+Red is only ever "enter a code". Reasons, retries and the N2K counters
+(frames/s and drops, once a minute) are in Signal K's debug log for this
+plugin, not on the page.
 
 **Allow switches.** The hub writes a switch the same way to a cloud hub's
 broker as to the GX's own: `W/<portal>/<type>/<instance>/<path>` with
@@ -208,7 +231,7 @@ Victron feed's three are in their own section below):
 |---|---|
 | `lib/stream.js` | Frames in, bytes out. Fast-packet reassembly, Actisense encoding, the heartbeat line and its counters, and the fast-packet rule built from the canboat table plus the proprietary ranges. Pure: no I/O, a `clock` injected for `up`. Written from the contract alone and checked byte for byte against a reference capture (39,455 messages identical). Writes within one 50 ms window leave as ONE WebSocket message (`BATCH_MS`, §6.1 "Carriage": boundaries carry no meaning), a tenth of the TLS records a message-per-frame cost on a Starlink uplink, and 50 ms of staleness against the one second the busy cap accepts; a batch the link refuses counts every write in it. A fast packet whose next frame has not come within 2 s (`PARTIAL_MS`) is expired, measured from its latest frame on the injected clock, so a lost message is never completed with a later message's bytes and the partials map stays bounded. |
 | `lib/connection.js` | The carrier. Builds the address from settings, dials with the token, writes bytes with the drop rule, reports `busy` / `down` back so the stream can count, redials, delivers command lines. Knows nothing about N2K: a later Victron feed reuses it as is. |
-| `index.js` | Signal K glue only. Plugin id, name, settings schema, `start`/`stop`, wiring the tap into the stream and the stream into the connection, the hub's commands, and the status line — `N2K: <state> · Victron: <state> · N frames/s · dropped N slow link, N no link`, each link its state and nothing else (the address is in the settings; a link switched off reads `off`, and with N2K off there are no counters); the dropped counts run from the moment the link first came up (frames dropped while still dialling after a start are the restart's price, not the link's health) while the heartbeat's own counters stay since-start as §5 defines them; one line, because Signal K's plugin page collapses line breaks. Each `start` makes a run record and every handler checks it is still the current one, so a stopped instance's stragglers are inert: the rest of a message after a `reboot`, an emit already in flight. The CAN tap runs inside the server's own emit, so a frame that throws is caught — the first logged at error, the streak's count at debug when it ends — and never reaches Signal K's N2K pipeline. |
+| `index.js` | Signal K glue only. Plugin id, name, settings schema, `start`/`stop`, wiring the tap into the stream and the stream into the connection, the hub's commands, and the status line — one short sentence from a fixed set (see "The status line" under Settings), with each link's reasons and the N2K counters in the debug log instead. Each `start` makes a run record and every handler checks it is still the current one, so a stopped instance's stragglers are inert: the rest of a message after a `reboot`, an emit already in flight. The CAN tap runs inside the server's own emit, so a frame that throws is caught — the first logged at error, the streak's count at debug when it ends — and never reaches Signal K's N2K pipeline. |
 
 The owner's code is a fourth, `lib/pairing.js`: the swap at the relay
 (`docs/n2k-stream.md` §6.1 "Pairing") and the file the result is kept in,
@@ -319,7 +342,7 @@ feed does not use it.
 | `lib/venus.js` | D-Bus access with `dbus-native`: enumerate `com.victronenergy.*`, bulk-read each with `GetItems`, follow `ItemsChanged` / `PropertiesChanged` and services coming and going. A service whose read fails is retried every 60 s until it reads or leaves the bus, logged once at error and then at debug, so a service still starting when Signal K asked is not silently absent until a restart. No `GetValue` beyond the portal id; one `SetValue` per write the owner allows (`set`), which resolves on the service's 0 and rejects with its code otherwise. Reports each body to a callback; renders nothing. |
 | `lib/victron.js` | Pure. The rendering rules (topic from bus name, instance and path; value by D-Bus signature with sorted keys; `null` for invalid; secrets masked; the skip list), the same rules backwards for a write (`writeFor`: a `W/` topic and payload to the service, path and value in the item's own signature, or the reason it is refused — `not a switch` first, from the topic alone, for anything outside `WRITABLE`, the relay outputs and the Multi's mode), and the MQTT wildcard matcher, compiled once per announced filter set (`createMatcher`: exact topics in a Set, wildcard filters pre-split), because the feed re-checks every stored topic on every announcement and a hub restart sends a burst of them. |
 | `lib/feed.js` | The client: connects with `mqtt`, holds the current value per topic, publishes a change only when its topic matches the hub's announced subscriptions (`wattknot/hub/subscriptions/+`, union), answers `R/` as the GX's broker does (keepalive with suppress: nothing; empty: full publish ending in `full_publish_completed`; one topic: republish it), publishes `system/0/Serial` and the writable flag retained and nothing else retained, hands a `W/` to the caller when writes are allowed and refuses it when not. |
-| `index.js` | Starts and stops the feed beside the N2K stream; a failure in one never touches the other; the status line shows both. D-Bus failing is retried from scratch every 30 s, logged on change, not on attempt (first at error, repeats at debug, recovery at debug with the count). A bus that answers but carries no Victron service — a Raspberry Pi running Signal K — is its own calm state, `Victron: no GX on this bus`, at debug only and looked at again every 5 minutes. Owns the write: the renderer's answer to the D-Bus set, and the log lines (the first refusal of a reason at error and its repeats at debug with the count when the streak ends, so a hub sending bad writes cannot flood the log; written at debug with the topic, never the value; failed at error). |
+| `index.js` | Starts and stops the feed beside the N2K stream; a failure in one never touches the other; the status line shows both. D-Bus failing is retried from scratch every 30 s, logged on change, not on attempt (first at error, repeats at debug, recovery at debug with the count). A bus that answers but carries no Victron service — a Raspberry Pi running Signal K — is its own calm state, *No Victron system found*, at debug only and looked at again every 5 minutes. Owns the write: the renderer's answer to the D-Bus set, and the log lines (the first refusal of a reason at error and its repeats at debug with the count when the streak ends, so a hub sending bad writes cannot flood the log; written at debug with the topic, never the value; failed at error). |
 
 The feed uses the boat ID or local address, and the token, that the N2K
 stream has; its own switch, "Send Victron data", turns it off (see
@@ -349,9 +372,9 @@ the SSH shell itself):
 
     ssh root@venus.local 'for p in $(pidof node); do grep -q signalk-server /proc/$p/cmdline && P=$p; done; echo "pid $P, cores $(nproc)"; grep VmRSS /proc/$P/status; cat /proc/loadavg; p1=$(awk "{print \$14+\$15}" /proc/$P/stat); read -r _ u1 n1 s1 i1 rest < /proc/stat; sleep 120; p2=$(awk "{print \$14+\$15}" /proc/$P/stat); read -r _ u2 n2 s2 i2 rest < /proc/stat; grep VmRSS /proc/$P/status; cat /proc/loadavg; echo "signalk cpu: $(( (p2-p1) * 100 / 100 / 120 )) % of one core"; echo "box busy: $(( ( (u2+n2+s2) - (u1+n1+s1) ) * 100 / ( (u2+n2+s2+i2) - (u1+n1+s1+i1) ) )) % of all cores"'
 
-Read the plugin's status line before and after: its `dropped` counters restart
-with the plugin, so a run after re-enabling is a clean window on how often
-the link backs up.
+Read the plugin's debug log before and after (`N2K: N frames/s, dropped N slow
+link, N no link`, once a minute): the counters restart with the plugin, so a
+run after re-enabling is a clean window on how often the link backs up.
 
 ## Licence
 
