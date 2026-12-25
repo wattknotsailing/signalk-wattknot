@@ -46,7 +46,7 @@
     "@canboat/pgns": "^6.0.2",
     "dbus-native": "^0.16.2",
     "mqtt": "^5.16.1",
-    "ws": "^8.22.0"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "aedes": "^0.51.3",
