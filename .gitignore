@@ -1,4 +1,5 @@
 node_modules/
 coverage/
 *.tgz
+npm-shrinkwrap.json
 .DS_Store

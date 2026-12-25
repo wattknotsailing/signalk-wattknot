@@ -1,6 +1,9 @@
 # The gate, on every push and pull request: the suite at its 100% coverage
-# threshold (jest.config.js). The publish workflow runs the same command
-# before it publishes; this one is so a red push is seen before it is tagged.
+# threshold (jest.config.js), then the package installed the way an owner's
+# Signal K server installs it, and what arrived compared with the runtime
+# packages of the lock (tools/check-install.js). The publish workflow runs the
+# same two commands before it publishes; this one is so a red push is seen
+# before it is tagged.
 # Actions are pinned to commit SHAs (the tag beside each), so a moved tag
 # cannot change what runs here.
 name: test
@@ -20,3 +23,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - run: npm run check-install

@@ -242,8 +242,11 @@ to a temporary name and renamed. It decides nothing about when to swap;
 ## Dependencies
 
 Four at runtime, declared in `package.json`, never borrowed from the server's
-own `node_modules` (which would break on a server upgrade). All four are already in Signal K's own tree on a GX, so nothing new
-lands on a boat.
+own `node_modules` (which would break on a server upgrade). With everything
+they need themselves that is 49 packages, about 18 MB, installed under the
+plugin's own folder at the versions the suite ran against (see "What lands
+on a boat" under Release). Signal K has its own copies of the four; the
+plugin does not share them, which is the price of pinning.
 
 - **`ws`**, the N2K stream's WebSocket client. Node's built-in client cannot
   send an `Authorization` header, and the contract puts the token in the
@@ -308,16 +311,62 @@ we never push to a boat.
   link the store shows. The licence withholds the Wattknot name: fork the
   code, not the brand.
 - **Mechanics.** A `v*` tag publishes, through
-  `.github/workflows/publish.yml`: the test gate must be green, the tag must
+  `.github/workflows/publish.yml`: the test gate and the install check must
+  be green, the tag must
   equal `package.json`'s version, and the publish goes through npm's trusted
   publishing (OIDC from this repository, no long-lived token anywhere,
   provenance attached by npm). The first version alone was published from a
   laptop, because a trusted publisher is configured in a package's own
   settings and the package had to exist first.
 
-To release: bump `version`, commit, `git tag v<version>`, push the tag.
+To release: bump `version` in `package.json` and in both places at the top
+of `package-lock.json`, commit, `git tag v<version>`, push the tag.
 `npm pack --dry-run` shows what the tarball will carry — the `files` entry
-keeps the tests and the Jest config out of it.
+keeps the tests, the Jest config and `tools/` out of it.
+
+**What lands on a boat.** The tarball is not the whole of it: npm also
+installs every package listed in the lock file the tarball carries. So there
+are two lock files, and only one is published:
+
+- `package-lock.json`, committed, is the full tree — Jest and the test
+  broker included. Development and CI install from it. npm never publishes a
+  file of that name.
+- `npm-shrinkwrap.json` is that lock minus every entry flagged dev
+  (`tools/shrinkwrap.js`): the same versions and integrity hashes, the 49
+  packages the plugin runs on and nothing else. It is written when the
+  package is packed (`prepack`), goes into the tarball, and is taken away
+  again (`postpack`). It is never committed: left in the repository it would
+  be the lock npm reads there, and the suite's own tools would not install.
+  If a pack fails halfway and leaves one behind, delete it.
+
+From 0.2.0 to 0.3.0 the full tree was published under the second name, and
+every install put 302 test packages, about 53 MB, on the owner's server
+beside the plugin: npm installs the dev entries of a dependency's lock file
+unless it is told to leave dev out, and Signal K's Appstore does not tell
+it. Nothing in them ran. Found 2026-12-25; updating to 0.3.1 removes them
+(seen on a laptop, npm 10.9.4, against a 0.3.0 installed from the registry).
+
+`npm run check-install` is the gate for it, in both workflows: it packs,
+installs the package by name into an empty folder with the Appstore's own
+command, and fails unless what is installed under the plugin is exactly the
+lock's runtime packages at their pinned versions, nothing is installed
+beside it, and the plugin loads from there. It prints the count and the
+size. The tarball's listing cannot stand in for it: the listing shows that
+a lock file is carried, not what npm will install from it.
+
+**A tarball file is not installed the way a boat installs.** npm reads the
+lock a package carries only when the registry's listing says it has one;
+installed from a file (`npm install ./signalk-wattknot-x.y.z.tgz`) the lock
+is ignored and every dependency is resolved afresh, at whatever is newest.
+So the check serves the candidate from a stand-in registry on localhost
+(`tools/check-install.js`) and installs it by name, and a local tarball
+install — step 1 of the acceptance below — proves the plugin's behaviour,
+not what a boat's `node_modules` will hold.
+
+The publish workflow is two jobs. `test` installs the development tree and
+runs the suite and the install check, with read access only. `publish`
+holds the permission to publish and installs nothing: packing needs only
+Node, so no package from `node_modules` runs beside that permission.
 
 Acceptance, in two steps on the Cerbo:
 
@@ -366,6 +415,11 @@ from `/proc`, the plugin toggled from Signal K's plugin page between them:
 Signal K at 41–43% of one core and 187–197 MB with the plugin on, 30% and
 169 MB with it off. **The plugin costs about 12 points of one core and
 20–28 MB.** The split between the two feeds was not measured.
+
+On disk, from 0.3.1: 49 packages under the plugin's folder in Signal K's
+`node_modules`, about 14 MB of files, which `du` reports as about 18 MB of
+disk (`npm run check-install` prints the count and the bytes of files for
+the build in hand). Measured on a laptop, not yet on a GX.
 
 The sample, for next time (BusyBox shell; `pidof` because `pgrep -f` matches
 the SSH shell itself):

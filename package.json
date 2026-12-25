@@ -1,6 +1,6 @@
 {
   "name": "signalk-wattknot",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Streams a boat's NMEA 2000 bus and Victron GX data to a Wattknot hub",
   "main": "index.js",
   "license": "Apache-2.0",
@@ -40,7 +40,10 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "jest"
+    "test": "jest",
+    "prepack": "node -e \"require('./tools/shrinkwrap').write('.')\"",
+    "postpack": "node -e \"require('./tools/shrinkwrap').remove('.')\"",
+    "check-install": "node tools/check-install.js"
   },
   "dependencies": {
     "@canboat/pgns": "^6.0.2",
