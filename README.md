@@ -1,17 +1,17 @@
 # Wattknot plugin for Signal K
 
-Package `signalk-wattknot` — the store's naming convention for every plugin;
-the name an owner sees in Signal K is **Wattknot Plugin**, because what they
-are looking at is this plugin, not the product it feeds.
+[Wattknot](https://wattknot.com) is a boat monitoring system that takes the
+guesswork out of boat life: learn how your boat really performs, monitor your
+systems and access your data on any device, aboard or ashore.
 
-A Signal K server plugin that streams a boat's NMEA 2000 bus to a Wattknot
-hub. It is the N2K producer for Wattknot's cloud tier: a boat with a Victron
-GX (or any Signal K server with a CAN connection) and no Wattknot gateway on
-board.
+This plugin connects your boat to Wattknot. It runs on your Signal K server,
+such as a Victron Cerbo GX, and sends Wattknot what's on your NMEA 2000
+network and your Victron system. It only reads, unless you choose to allow
+switches.
 
-Both feeds were accepted on a Cerbo GX against a hub through the cloud. Seven source files, each with its tests
-beside it, at 100% coverage. "Installing" below is for an owner; the rest of
-this README is the design and the developer documentation.
+You'll need a Wattknot account:
+[request access](https://wattknot.com/request-access). Setting up a Cerbo GX?
+[Follow the step-by-step guide](https://wattknot.com/help/cerbo-gx).
 
 ## Installing
 
@@ -51,6 +51,21 @@ inverter, charger or relays from its own switch controls; everything else is
 read-only. Updates arrive the way every Signal K plugin's do: the Appstore
 shows *update available* and you click it. Nothing is ever pushed to the
 boat.
+
+## For developers
+
+Package `signalk-wattknot` — the store's naming convention for every plugin;
+the name an owner sees in Signal K is **Wattknot Plugin**, because what they
+are looking at is this plugin, not the product it feeds.
+
+A Signal K server plugin that streams a boat's NMEA 2000 bus to a Wattknot
+hub. It is the N2K producer for Wattknot's cloud tier: a boat with a Victron
+GX (or any Signal K server with a CAN connection) and no Wattknot gateway on
+board.
+
+Both feeds were accepted on a Cerbo GX against a hub through the cloud. Seven source files, each with its tests
+beside it, at 100% coverage. "Installing" above is for an owner; the rest of
+this README is the design and the developer documentation.
 
 ## Stance
 

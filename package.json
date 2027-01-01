@@ -1,7 +1,7 @@
 {
   "name": "signalk-wattknot",
   "version": "0.3.1",
-  "description": "Streams a boat's NMEA 2000 bus and Victron GX data to a Wattknot hub",
+  "description": "Connects your boat's NMEA 2000 instruments and Victron GX to Wattknot, the boat monitoring system",
   "main": "index.js",
   "license": "Apache-2.0",
   "author": "Wattknot",
@@ -29,7 +29,7 @@
     "type": "git",
     "url": "git+https://github.com/wattknotsailing/signalk-wattknot.git"
   },
-  "homepage": "https://github.com/wattknotsailing/signalk-wattknot#readme",
+  "homepage": "https://wattknot.com",
   "bugs": {
     "url": "https://github.com/wattknotsailing/signalk-wattknot/issues"
   },
